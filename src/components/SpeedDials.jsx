@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import useDialogFocus from '../hooks/useDialogFocus';
-import { Plus, X, FolderInput, ChevronLeft } from "lucide-react";
+import { Plus, X, FolderInput, Check, Pencil } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import {
   moveSpeedDials,
@@ -25,7 +25,8 @@ const FALLBACK_SPEED_DIALS = [
 ];
 
 const SpeedDials = ({ onCountChange }) => {
-  const containerRef = useRef(null);
+  const tilesRef = useRef(null);
+  const listRef = useRef(null);
   const { currentUser } = useAuth();
   const effectiveUid = currentUser?.uid || "local_guest";
 
@@ -39,7 +40,6 @@ const SpeedDials = ({ onCountChange }) => {
   const [destination, setDestination] = useState('');
   const [picked, setPicked] = useState([]);
   const groupDialog = useRef(null);
-  useDialogFocus(groupDialog, organizing, () => setOrganizing(false));
   const folders = [...new Set(speedDials.map(item => item.folder).filter(Boolean))];
   const activeFolder = folders.includes(folder) ? folder : '';
   const visibleDials = speedDials.filter(item => (item.folder || '') === activeFolder);
@@ -62,12 +62,15 @@ const SpeedDials = ({ onCountChange }) => {
   }
   const [loading, setLoading] = useState(false);
   const [showAddDialog, setShowAddDialog] = useState(false);
+  const folderPanelOpen = Boolean(organizing || activeFolder) && !showAddDialog;
+  const closeFolderPanel = () => organizing ? setOrganizing(false) : setFolder('');
+  useDialogFocus(groupDialog, folderPanelOpen, closeFolderPanel);
   const dialogRef = useRef(null);
   useDialogFocus(dialogRef, showAddDialog, () => setShowAddDialog(false));
   const [newItem, setNewItem] = useState({ name: "", url: "", logo: "" });
   const [urlSuggestions, setUrlSuggestions] = useState([]);
   const [isUrlManuallyEdited, setIsUrlManuallyEdited] = useState(false);
-  const [containerSize, setContainerSize] = useState({ width: 720, height: 125 });
+  const [capacity, setCapacity] = useState(0);
   const [glassTheme, setGlassTheme] = useState(() => getGlassTheme(effectiveUid));
 
   useEffect(() => {
@@ -114,22 +117,27 @@ const SpeedDials = ({ onCountChange }) => {
     }
   }, [rootCount, onCountChange]);
 
-  // Measure container dimensions on resize
+  // Count placeholders only in space left below the toolbar, using rendered tile sizes.
   useEffect(() => {
-    if (!containerRef.current) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.contentRect.width > 50) {
-          setContainerSize({
-            width: Math.round(entry.contentRect.width),
-            height: Math.round(entry.contentRect.height),
-          });
-        }
-      }
-    });
-    ro.observe(containerRef.current);
-    return () => ro.disconnect();
-  }, []);
+    const list = listRef.current;
+    const tiles = tilesRef.current;
+    const measure = () => {
+      const tile = tiles.firstElementChild;
+      if (!tile || list.clientWidth < 640) { setCapacity(0); return; }
+      const style = getComputedStyle(tiles);
+      const columnGap = parseFloat(style.columnGap);
+      const rowGap = parseFloat(style.rowGap);
+      const columns = Math.floor((tiles.clientWidth + columnGap) / (tile.offsetWidth + columnGap));
+      const rowHeight = Math.max(...Array.from(tiles.children, child => child.offsetHeight));
+      const rows = Math.floor((list.clientHeight + rowGap) / (rowHeight + rowGap));
+      setCapacity(columns * rows);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    observer.observe(tiles);
+    measure();
+    return () => observer.disconnect();
+  }, [speedDials, activeFolder]);
 
   useEffect(() => {
     const cached = getCachedUserData(effectiveUid);
@@ -193,27 +201,17 @@ const SpeedDials = ({ onCountChange }) => {
   };
 
   // Calculate grid capacity based on width and height
-  const slotWidth = 92;
-  const numCols = Math.max(1, Math.floor((containerSize.width + 12) / slotWidth));
-  const slotHeight = 92;
-  const numRows = Math.max(1, Math.floor((containerSize.height + 12) / slotHeight));
-  const totalCapacity = numCols * numRows;
-
-  // Extra width/capacity will render as dotted thumbnail placeholder areas (hidden on compact screens)
-  const isNarrow = containerSize.width < 640;
-  const emptySlotsCount = isNarrow ? 0 : Math.max(0, totalCapacity - (activeFolder ? visibleDials.length : rootCount));
+  const emptySlotsCount = Math.max(0, capacity - rootCount);
 
   return (
     <div
-      ref={containerRef}
-      className="speed-dials-dock relative w-full h-full min-h-[110px] dark-glass rounded-2xl p-3 sm:p-3.5 border border-white/10 shadow-2xl flex flex-col items-center overflow-y-auto select-none group"
+      className="speed-dials-dock relative w-full h-full min-h-[110px] dark-glass rounded-2xl px-3 py-1.5 sm:px-3.5 border border-white/10 shadow-2xl flex flex-col items-center select-none group"
       style={{
         ...getGlassStyleForPart(glassTheme.speedDial),
         ...getTextStyleForPart(glassTheme.speedDial),
       }}
     >
-      <div className="flex w-full items-center gap-2 px-1 pb-1 text-xs">
-        {activeFolder && <button type="button" className="flex min-w-0 items-center gap-1 rounded px-1" onClick={() => setFolder('')} aria-label="Back to all shortcuts"><ChevronLeft size={15} />{activeFolder}</button>}
+      <div className="flex w-full shrink-0 items-center gap-2 px-1 pb-1 text-xs">
         <button type="button" onClick={() => organize([], activeFolder)} className="ml-auto mr-7 flex items-center gap-1 rounded px-1 text-slate-300 hover:text-white"><FolderInput size={14}/> Organize</button>
       </div>
       {/* Quick Add shortcut button on dock corner */}
@@ -226,9 +224,10 @@ const SpeedDials = ({ onCountChange }) => {
         <Plus size={14} />
       </button>
 
-      <div className="my-auto w-full flex items-center justify-center gap-2 sm:gap-3 flex-wrap">
+      <div ref={listRef} className="scrollbar-hide flex min-h-0 w-full flex-auto flex-col overflow-x-hidden overflow-y-auto">
+      <div ref={tilesRef} className="my-auto flex w-full shrink-0 flex-wrap items-center justify-center gap-2 sm:gap-3">
         {/* 1. Existing Shortcut Items */}
-        {!activeFolder && folders.map(name => (
+        {folders.map(name => (
           <button key={name} type="button" aria-label={'Open folder ' + name}
             onDragOver={e => e.preventDefault()} onDrop={e => dropShortcut(e, name)}
             onClick={() => setFolder(name)} className="flex w-16 flex-col items-center gap-1 rounded-xl p-1 hover:bg-white/10 sm:w-20">
@@ -237,7 +236,7 @@ const SpeedDials = ({ onCountChange }) => {
             </span><span className="max-w-full truncate text-xs">{name}</span>
           </button>
         ))}
-        {visibleDials.map((item) => (
+        {speedDials.filter(item => !item.folder).map((item) => (
           <div
             key={item.id}
             className="flex flex-col items-center justify-center p-1.5 rounded-xl hover:bg-white/10 transition-all duration-200 group/item relative cursor-pointer w-16 sm:w-20"
@@ -328,24 +327,72 @@ const SpeedDials = ({ onCountChange }) => {
         )}
       </div>
 
-      {organizing && createPortal(
-        <div className="fixed inset-0 z-[99999] grid place-items-center bg-black/70 p-4" onClick={() => setOrganizing(false)}>
-          <form ref={groupDialog} role="dialog" aria-modal="true" aria-label="Organize shortcuts" tabIndex={-1}
-            className="flex max-h-[85dvh] w-full max-w-sm flex-col gap-3 rounded-2xl border border-white/15 bg-slate-900 p-5 text-sm text-white"
+      </div>
+
+      {folderPanelOpen && createPortal(
+        <div className="fixed inset-0 z-[99999] grid place-items-center bg-black/55 p-4 backdrop-blur-md" onClick={closeFolderPanel}>
+          <form ref={groupDialog} role="dialog" aria-modal="true" aria-label={organizing ? 'Organize shortcuts' : activeFolder} tabIndex={-1}
+            className="flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-[2rem] border border-white/15 bg-slate-950/85 text-sm text-white shadow-2xl"
             onClick={e => e.stopPropagation()} onSubmit={e => {
-              e.preventDefault(); moveSpeedDials(effectiveUid, picked, destination);
+              e.preventDefault();
+              if (!organizing || !picked.length) return;
+              moveSpeedDials(effectiveUid, picked, destination);
               setFolder(destination.trim()); setOrganizing(false);
             }}>
-            <h2 className="font-semibold">Organize shortcuts</h2>
-            <label>Folder name<input value={destination} onChange={e => setDestination(e.target.value)} maxLength={40}
-              placeholder="Leave blank for the main dock" list="dial-folders" className="mt-1 w-full rounded-lg bg-black/40 p-2" /></label>
-            <datalist id="dial-folders">{folders.map(name => <option key={name} value={name}/>)}</datalist>
-            <div className="overflow-auto">{speedDials.map(item => <label key={item.id} className="flex items-center gap-2 py-2">
-              <input type="checkbox" checked={picked.includes(item.id)} onChange={e => setPicked(e.target.checked ? [...picked, item.id] : picked.filter(id => id !== item.id))} />
-              {item.name}<small className="ml-auto text-slate-400">{item.folder}</small>
-            </label>)}</div>
-            <div className="flex justify-end gap-3"><button type="button" onClick={() => setOrganizing(false)}>Cancel</button>
-              <button disabled={!picked.length} className="rounded-lg bg-sky-700 px-3 py-2 disabled:opacity-40">Move shortcuts</button></div>
+            <header className="relative shrink-0 px-10 pb-4 pt-7 text-center sm:px-12">
+              {organizing ? <>
+                <div className="relative mx-auto max-w-64">
+                  <input aria-label="Folder name" value={destination} onChange={e => setDestination(e.target.value)} maxLength={40}
+                    placeholder="Folder name" list="dial-folders"
+                    className="w-full rounded-xl border border-transparent bg-transparent px-5 py-1 text-center text-2xl font-semibold tracking-tight text-white placeholder:text-slate-300 hover:bg-white/5 focus:border-sky-300/60 focus:bg-white/5" />
+                  <Pencil size={13} className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 text-slate-400" />
+                </div>
+                <datalist id="dial-folders">{folders.map(name => <option key={name} value={name}/>)}</datalist>
+                <p className="mt-1 text-xs text-slate-300">Choose shortcuts. Leave the name blank for the main dock.</p>
+              </> : <>
+                <h2 className="break-words text-2xl font-semibold tracking-tight">{activeFolder}</h2>
+                <button type="button" onClick={closeFolderPanel} aria-label="Back to all shortcuts"
+                  className="absolute right-3 top-3 grid size-9 place-items-center rounded-full text-slate-300 hover:bg-white/10"><X size={17}/></button>
+              </>}
+            </header>
+            <div className="mx-3 min-h-0 overflow-y-auto rounded-[1.5rem] border border-white/10 bg-white/[.055] p-3 sm:mx-5 sm:p-4">
+              <div className="grid grid-cols-3 items-start gap-x-2 gap-y-4 sm:grid-cols-4">
+                {(organizing ? speedDials : visibleDials).map(item => {
+                  const selected = picked.includes(item.id);
+                  const tile = <>
+                    <span className={'relative grid size-12 place-items-center rounded-2xl border shadow-sm sm:size-14 ' +
+                      (organizing && selected ? 'border-sky-300 bg-sky-400/15 ring-1 ring-sky-300' : 'border-white/15 bg-black/25')}>
+                      <span className="grid size-8 place-items-center overflow-hidden rounded-lg">
+                        <SiteThumbnail {...item} className="size-8 object-contain" />
+                      </span>
+                      {organizing && selected && <span className="absolute -right-1 -top-1 grid size-5 place-items-center rounded-full bg-sky-300 text-slate-950"><Check size={13}/></span>}
+                    </span>
+                    <span className="w-full truncate text-center text-xs font-medium">{item.name}</span>
+                  </>;
+                  const tileClass = 'flex min-w-0 cursor-pointer flex-col items-center gap-1.5 rounded-xl py-1 hover:bg-white/5';
+                  return organizing ? <label key={item.id} className={tileClass + ' relative has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-sky-300'}>
+                    <input type="checkbox" aria-label={item.name} className="sr-only" checked={selected} onChange={e =>
+                      setPicked(e.target.checked ? [...picked, item.id] : picked.filter(id => id !== item.id))} />
+                    {tile}{item.folder && <small className="max-w-full truncate text-[10px] text-slate-400">{item.folder}</small>}
+                  </label> : <div key={item.id} className="group/tile relative min-w-0">
+                    <a className={tileClass} href={item.url} aria-label={'Open ' + item.name} draggable
+                      onDragStart={e => e.dataTransfer.setData('application/x-glasstab-dial', String(item.id))}
+                      onDragOver={e => e.preventDefault()} onDrop={e => dropShortcut(e, item)}>{tile}</a>
+                    <button type="button" aria-label={'Delete ' + item.name + ' shortcut'} onClick={e => handleDeleteItem(e, item.id)}
+                      className="absolute right-0 top-0 grid size-5 place-items-center rounded-full bg-slate-800 text-slate-200 sm:opacity-0 sm:group-hover/tile:opacity-100 sm:group-focus-within/tile:opacity-100"><X size={12}/></button>
+                  </div>;
+                })}
+              </div>
+            </div>
+            <footer className="flex shrink-0 items-center justify-between gap-2 px-5 py-4">
+              {organizing ? <>
+                <button type="button" onClick={closeFolderPanel} className="rounded-xl px-3 py-2 text-slate-300 hover:bg-white/10">Cancel</button>
+                <button disabled={!picked.length} className="rounded-full bg-sky-300 px-4 py-2 font-semibold text-slate-950 disabled:opacity-40">Move shortcuts</button>
+              </> : <>
+                <button type="button" onClick={() => organize([], activeFolder)} className="flex items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/10"><FolderInput size={16}/> Organize</button>
+                <button type="button" onClick={() => setShowAddDialog(true)} className="flex items-center gap-2 rounded-xl px-3 py-2 hover:bg-white/10"><Plus size={16}/> Add shortcut</button>
+              </>}
+            </footer>
           </form>
         </div>, document.body)}
       {/* Add Modal rendered via portal directly on document.body */}

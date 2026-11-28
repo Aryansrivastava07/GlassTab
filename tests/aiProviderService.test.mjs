@@ -136,3 +136,13 @@ test('a denied usage check stops the provider request', async () => {
   try { await assert.rejects(service.sendAiMessage({ userMessage: 'Hi' }), /Sign in with Google/); }
   finally { delete globalThis.usageGuard; }
 });
+
+test('studio header follows the free route, personal model, vision, and image modes', () => {
+  const settings = { provider: 'gemini', model: 'custom-model', hasKey: false, files: [] };
+  const route = overrides => service.studioChatRoute({ ...settings, ...overrides });
+  assert.deepEqual(route({}), { source: 'free-text', provider: 'GroqCloud', model: 'openai/gpt-oss-20b' });
+  assert.equal(route({ hasKey: true }).model, 'custom-model');
+  assert.equal(route({ imageMode: 'free' }).model, 'FLUX.1 Schnell');
+  assert.equal(route({ imageMode: 'paid' }).model, service.IMAGE_MODEL);
+  assert.equal(route({ provider: 'groqcloud', hasKey: true, files: [{ name: 'photo.png', type: 'image/png' }] }).model, service.GROQ_VISION);
+});

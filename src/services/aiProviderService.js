@@ -99,6 +99,16 @@ export const imageModeNotice = (provider) => provider === 'gemini'
 
 const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
 const isTextFile = (file) => /\.(txt|md|csv|json)$/i.test(file.name);
+export function studioChatRoute({ provider, model, hasKey, imageMode, files, useWebSearch }) {
+  if (imageMode === 'free') return { source: 'free-image', provider: 'Cloudflare', model: 'FLUX.1 Schnell' };
+  if (imageMode === 'paid') return { source: 'personal', provider: 'Gemini', model: IMAGE_MODEL };
+  if (!hasKey && !files.length && !useWebSearch) {
+    return { source: 'free-text', provider: 'GroqCloud', model: AI_PROVIDERS.groqcloud.model };
+  }
+  const vision = provider === 'groqcloud' && files.some(file => !isTextFile(file) && imageTypes.includes(file.type));
+  return { source: 'personal', provider: AI_PROVIDERS[provider].label, model: vision ? GROQ_VISION : model.trim() };
+}
+
 export function validateFiles(files, provider, createImage) {
   if (createImage && provider !== 'gemini') throw new Error(imageModeNotice(provider));
   if (files.length > 3 || files.reduce((size, file) => size + file.size, 0) > 3 * 1024 * 1024) {
@@ -129,7 +139,7 @@ export const sendAiMessage = async ({ provider = 'gemini', model, character, use
   if (!key) throw new Error('MISSING_API_KEY');
   const binary = await Promise.all(files.filter(file => !isTextFile(file)).map(encodeFile));
   const documents = await Promise.all(files.filter(isTextFile).map(async file => `Attachment ${file.name}\n${await file.text()}`));
-  const modelName = createImage ? IMAGE_MODEL : provider === 'groqcloud' && binary.length ? GROQ_VISION : (model || selected.model).trim();
+  const modelName = studioChatRoute({ provider, model: model || selected.model, hasKey: true, imageMode: createImage ? 'paid' : false, files, useWebSearch }).model;
   if (!/^[a-zA-Z0-9._:/-]+$/.test(modelName)) throw new Error('Invalid model ID.');
   const isGroqGptOss = provider === 'groqcloud' && /^openai\/gpt-oss-(20b|120b)$/.test(modelName);
   const messages = [...getBoundedHistory(history), { role: 'user', text: [userMessage.trim(), ...documents].join('\n\n') }];

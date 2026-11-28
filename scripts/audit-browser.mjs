@@ -135,6 +135,14 @@ try {
   await clickText('Save');
   await waitFor(() => document.querySelector('[aria-label="GlassTab quick start"]').innerText.includes('Finish the prototype'));
   await clickText('Open dashboard');
+  await waitFor(() => {
+    const dock = document.querySelector('.speed-dials-dock');
+    const list = dock?.querySelector('.overflow-y-auto');
+    return !!list && dock.scrollHeight <= dock.clientHeight + 1 &&
+      list.scrollHeight <= list.clientHeight + 1 && getComputedStyle(list).scrollbarWidth === 'none';
+  });
+  await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 720, deviceScaleFactor: 1, mobile: false });
+  await waitFor(() => !!document.querySelector('.simple-dashboard .speed-dials-dock'));
   await clickText('Organize');
   await waitFor(() => !!document.querySelector('[aria-label="Organize shortcuts"]'));
   await evaluate(() => {
@@ -143,10 +151,18 @@ try {
     dialog.querySelector('input[list]').focus();
   });
   await send('Input.insertText', { text: 'Research' });
+  await waitFor(() => {
+    const panel = document.querySelector('[aria-label="Organize shortcuts"]');
+    return panel && panel.clientWidth <= innerWidth && panel.scrollWidth <= panel.clientWidth + 1;
+  });
+  await screenshot('folder-picker-mobile');
   await clickText('Move shortcuts');
   await waitFor(() => !!document.querySelector('[aria-label="Back to all shortcuts"]'));
+  assert(await evaluate(() => document.querySelector('[role="dialog"][aria-label="Research"]')?.querySelectorAll('a[href]').length === 2));
+  await screenshot('folder-open');
   await evaluate(() => document.querySelector('[aria-label="Back to all shortcuts"]').click());
   await waitFor(() => !!document.querySelector('[aria-label="Open folder Research"]'));
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   await send('Page.reload');
   await waitFor(() => !!document.querySelector('[aria-label="Open folder Research"]'));
   assert(await evaluate(() => !document.querySelector('[aria-label="GlassTab quick start"]')));

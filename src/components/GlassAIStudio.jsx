@@ -1,7 +1,7 @@
 import './StudioEntry.css';
 ﻿import React, { useState, useEffect, useRef } from 'react';
 import { generateFreeImage, sendFreeText } from '../services/aiAccess';
-import { getBoundedHistory, imageModeNotice, validateFiles, GROQ_VISION } from '../services/aiProviderService';
+import { getBoundedHistory, studioChatRoute, imageModeNotice, validateFiles, GROQ_VISION } from '../services/aiProviderService';
 import { deleteLocalMedia, getLocalMedia, saveLocalMedia } from '../utils/localMediaDb';
 import useDialogFocus from '../hooks/useDialogFocus';
 import {
@@ -249,7 +249,8 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
   const [activeThreadId, setActiveThreadId] = useState(null);
 
   const [inputMessage, setInputMessage] = useState('');
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [pendingRoute, setPendingRoute] = useState(null);
+  const isGenerating = Boolean(pendingRoute);
   const [useWebSearch, setUseWebSearch] = useState(false);
 
   // Modals & Panels
@@ -344,6 +345,9 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
   useDialogFocus(voiceDialogRef, isActive && showVoiceKey, () => setShowVoiceKey(false));
   const voiceModeRef = useRef(null);
   const isVoiceMode = Boolean(voiceStage);
+  const composerRoute = studioChatRoute({ provider, model: activeModel, hasKey, imageMode: createImage, files, useWebSearch });
+  const headerRoute = isVoiceMode ? { provider: 'Gemini Live', model: LIVE_MODEL } : pendingRoute || composerRoute;
+  const headerLabel = [headerRoute.provider, headerRoute.model].join(' \u00b7 ');
   const isGeneratingRef = useRef(false);
 
   const messagesEndRef = useRef(null);
@@ -509,9 +513,12 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
 
     if (voiceModeRef.current) stopVoiceConversation();
     const attachments = customPrompt ? [] : files;
-    const freeImage = !customPrompt && createImage === 'free';
+    const route = customPrompt
+      ? studioChatRoute({ provider, model: activeModel, hasKey, imageMode: false, files: attachments, useWebSearch })
+      : composerRoute;
+    const freeImage = route.source === 'free-image';
     const generate = !customPrompt && createImage === 'paid';
-    const freeText = !hasKey && !freeImage && !generate && !attachments.length && !useWebSearch;
+    const freeText = route.source === 'free-text';
     if (!hasKey && !freeImage && !freeText) { setShowApiKeyModal(true); return; }
     if (freeText && textToSend.length > 4000) { setToolError('Free chat accepts up to 4,000 characters per message.'); return; }
     if (freeImage && (attachments.length || textToSend.length > 2048)) {
@@ -559,7 +566,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
     setThreads(updatedThreads);
     saveChatThreads(updatedThreads);
     isGeneratingRef.current = true;
-    setIsGenerating(true);
+    setPendingRoute(route);
 
     try {
       const reply = freeImage ? await generateFreeImage(textToSend)
@@ -629,7 +636,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
       }
     } finally {
       isGeneratingRef.current = false;
-      setIsGenerating(false);
+      setPendingRoute(null);
     }
   };
 
@@ -696,13 +703,13 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
         
         {/* Sidebar Header */}
         <div className="p-4 border-b border-white/10 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 to-sky-500 flex items-center justify-center text-white shadow-md shadow-sky-500/20">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="shrink-0 w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 to-sky-500 flex items-center justify-center text-white shadow-md shadow-sky-500/20">
               <Sparkles size={16} />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-sm font-bold text-white tracking-tight leading-tight">AI Studio</h2>
-              <span className="text-[10px] text-gray-400 font-mono">{providerInfo.label} · {activeModel}</span>
+              <span title={headerLabel} className="block truncate text-[10px] text-gray-400 font-mono">{headerLabel}</span>
             </div>
           </div>
           

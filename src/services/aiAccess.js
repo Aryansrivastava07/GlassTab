@@ -1,6 +1,7 @@
 import { auth } from '../firebase';
 
-const endpoint = (import.meta.env.VITE_AI_WORKER_URL || '').replace(/\/$/, '');
+const endpoint = (import.meta.env.VITE_AI_WORKER_URL?.trim() ||
+  (import.meta.env.PROD ? 'https://glasstab-ai.glasstab.workers.dev' : '')).replace(/\/$/, '');
 
 export async function googleSession() {
   const user = auth.currentUser;

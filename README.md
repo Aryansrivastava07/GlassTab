@@ -1,6 +1,7 @@
 # 🪟 GlassTab — Futuristic Glassmorphic AI New Tab Dashboard
 
 <p align="center">
+  <a href="https://glasstab-try.glasstab.workers.dev/"><strong>Try GlassTab as a guest</strong></a> ·
   <a href="https://aryansrivastava07.github.io/GlassTab/glasstab-extension.zip">
     <img src="https://img.shields.io/badge/⚡_Direct_Download-Extension_(.ZIP)-2ea44f?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Direct Download Extension" />
   </a>
@@ -70,6 +71,10 @@ Want to start using GlassTab right away? No Node.js, Git, or build tools are req
 ## ✨ Key Features
 
 ### Google sign-in and AI usage setup
+
+The guest site opens the dashboard directly. Open **AI Studio** to chat with a companion, create an image, or use Talk. Each public IP gets three chat requests, one image request, and two spoken replies per UTC day. Site-wide daily budgets are 100 chat requests, 20 images, and 60 spoken replies. Talk uses browser speech recognition and playback. Personal provider keys are disabled on the Try site. No account, extension installation, or API key is required.
+
+To publish the guest site to the GlassTab Cloudflare account, run `npm run build:guest` followed by `npx wrangler@4 deploy --config guest/wrangler.toml` from the repository root. It uses Workers AI and the existing D1 usage table.
 
 GlassTab requires Google sign-in for chat, web search, attachments, Gemini Live, AI widget generation and image generation. The free **Tools > Create image (free)** action uses a Cloudflare Worker with FLUX.1 Schnell. It accepts text prompts and works independently of the chat provider and chat API key. The Gemini image option remains available for paid generation with reference images.
 

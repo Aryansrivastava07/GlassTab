@@ -1,4 +1,5 @@
 import './StudioEntry.css';
+import { tryMode, guestReply, startGuestTalk } from '../services/guestStudio';
 ﻿import React, { useState, useEffect, useRef } from 'react';
 import { generateFreeImage, sendFreeText } from '../services/aiAccess';
 import { getBoundedHistory, studioChatRoute, imageModeNotice, validateFiles, GROQ_VISION } from '../services/aiProviderService';
@@ -221,7 +222,8 @@ export const GlassAIStudio = ({ onScrollToDashboard, isActive = true }) => {
   const { googleUser } = useAuth();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  if (googleUser) return <SignedInStudio key={googleUser.uid} effectiveUid={googleUser.uid} isActive={isActive} onScrollToDashboard={onScrollToDashboard} />;
+  if (tryMode) return <Studio effectiveUid="local_guest" isActive={isActive} onScrollToDashboard={onScrollToDashboard} />;
+  if (googleUser) return <Studio key={googleUser.uid} effectiveUid={googleUser.uid} isActive={isActive} onScrollToDashboard={onScrollToDashboard} />;
   return <section className="entry-panel" aria-labelledby="studio-login-heading">
     <header className="entry-cover">
       <div className="entry-brand"><Sparkles size={18}/>AI Studio</div>
@@ -241,7 +243,7 @@ export const GlassAIStudio = ({ onScrollToDashboard, isActive = true }) => {
   </section>;
 };
 
-function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
+function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
   // --- STATE ---
   const [characters, setCharacters] = useState(() => getAllCharacters());
   const [activeCharacterId, setActiveCharacterId] = useState('ginnie'); // Ginnie as highlighted, Default available
@@ -284,15 +286,16 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
       document.removeEventListener('focusin', dismiss);
     };
   }, [showTools]);
-  const [apiKeyInput, setApiKeyInput] = useState(() => getProviderApiKey(getAiSettings().provider));
+  const [apiKeyInput, setApiKeyInput] = useState(() => tryMode ? '' : getProviderApiKey(getAiSettings().provider));
   const [showKeyPassword, setShowKeyPassword] = useState(false);
   const [apiKeyNotice, setApiKeyNotice] = useState('');
-  const [hasKey, setHasKey] = useState(() => Boolean(getProviderApiKey(getAiSettings().provider).trim()));
+  const [hasKey, setHasKey] = useState(() => !tryMode && Boolean(getProviderApiKey(getAiSettings().provider).trim()));
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
 
 
   // Subscribe to real-time Cloud Firestore encrypted Gemini key
   useEffect(() => {
+    if (tryMode) return;
     const unsubKey = subscribeToCloudGeminiKey(effectiveUid, (cloudKey) => {
       if (provider === 'gemini') {
         setApiKeyInput(cloudKey || '');
@@ -345,8 +348,9 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
   useDialogFocus(voiceDialogRef, isActive && showVoiceKey, () => setShowVoiceKey(false));
   const voiceModeRef = useRef(null);
   const isVoiceMode = Boolean(voiceStage);
-  const composerRoute = studioChatRoute({ provider, model: activeModel, hasKey, imageMode: createImage, files, useWebSearch });
-  const headerRoute = isVoiceMode ? { provider: 'Gemini Live', model: LIVE_MODEL } : pendingRoute || composerRoute;
+  const guestTextRoute = { source: 'free-text', provider: 'Cloudflare', model: 'Llama 3.1 8B' };
+  const composerRoute = tryMode && !createImage ? guestTextRoute : studioChatRoute({ provider, model: activeModel, hasKey, imageMode: createImage, files, useWebSearch });
+  const headerRoute = isVoiceMode && tryMode ? { provider: 'Guest Talk', model: 'Llama 3.1 8B' } : isVoiceMode ? { provider: 'Gemini Live', model: LIVE_MODEL } : pendingRoute || composerRoute;
   const headerLabel = [headerRoute.provider, headerRoute.model].join(' \u00b7 ');
   const isGeneratingRef = useRef(false);
 
@@ -514,12 +518,13 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
     if (voiceModeRef.current) stopVoiceConversation();
     const attachments = customPrompt ? [] : files;
     const route = customPrompt
-      ? studioChatRoute({ provider, model: activeModel, hasKey, imageMode: false, files: attachments, useWebSearch })
+      ? tryMode ? guestTextRoute : studioChatRoute({ provider, model: activeModel, hasKey, imageMode: false, files: attachments, useWebSearch })
       : composerRoute;
     const freeImage = route.source === 'free-image';
     const generate = !customPrompt && createImage === 'paid';
     const freeText = route.source === 'free-text';
     if (!hasKey && !freeImage && !freeText) { setShowApiKeyModal(true); return; }
+    if (tryMode && textToSend.length > 1000) { setToolError('Guest prompts can contain up to 1,000 characters.'); return; }
     if (freeText && textToSend.length > 4000) { setToolError('Free chat accepts up to 4,000 characters per message.'); return; }
     if (freeImage && (attachments.length || textToSend.length > 2048)) {
       setToolError('Free image generation accepts a text prompt up to 2,048 characters. Remove any attachments.'); return;
@@ -569,7 +574,8 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
     setPendingRoute(route);
 
     try {
-      const reply = freeImage ? await generateFreeImage(textToSend)
+      const reply = tryMode ? await guestReply(freeImage ? 'image' : 'chat', textToSend, getBoundedHistory(targetThread.messages), activeCharacter.systemPrompt)
+        : freeImage ? await generateFreeImage(textToSend)
         : freeText ? await sendFreeText(textToSend, getBoundedHistory(targetThread.messages), activeCharacter.systemPrompt)
         : await sendAiMessage({
         provider,
@@ -643,13 +649,15 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
   const toggleVoiceConversation = async () => {
     if (voiceModeRef.current) return stopVoiceConversation();
     if (isGeneratingRef.current || !activeThread) return;
-    const key = localStorage.getItem(voiceKeyStorage) || getGeminiApiKey();
+    const key = tryMode ? '' : localStorage.getItem(voiceKeyStorage) || getGeminiApiKey();
     const controller = new AbortController();
     voiceModeRef.current = controller;
     setVoiceError('');
     setVoiceStage('Connecting');
     try {
-      await startGeminiLive({
+      const startVoice = tryMode ? startGuestTalk : startGeminiLive;
+      await startVoice({
+        history: getBoundedHistory(activeThread.messages),
         shared: !key,
         signal: controller.signal,
         instruction: activeCharacter.systemPrompt + ' Give concise, natural spoken replies.',
@@ -668,7 +676,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
           if (controller.signal.aborted) return;
           const timestamp = new Date().toISOString();
           const messages = [['user', input], ['model', output]].filter(([, text]) => text)
-            .map(([role, text]) => ({ id: crypto.randomUUID(), timestamp, role, text, modelUsed: LIVE_MODEL }));
+            .map(([role, text]) => ({ id: crypto.randomUUID(), timestamp, role, text, modelUsed: tryMode ? 'Guest Talk' : LIVE_MODEL }));
           const updated = getChatThreads().map(thread => thread.id === activeThread.id
             ? { ...thread, title: thread.messages.length ? thread.title : (input || output).slice(0, 32),
                 updatedAt: timestamp, messages: [...thread.messages, ...messages] }
@@ -767,7 +775,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
 
         {/* Sidebar Footer: selected provider key */}
         <div className="p-3.5 border-t border-white/10 bg-black/20 space-y-2">
-          {hasKey ? (
+          {tryMode ? <p className="text-xs text-sky-200">Guest limits per network each UTC day: 3 messages, 1 image, 2 spoken replies.</p> : hasKey ? (
             <div className="flex items-center justify-between p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-300">
               <span className="flex items-center gap-1.5 font-medium">
                 <ShieldCheck size={14} className="text-emerald-400" />
@@ -843,9 +851,9 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
                   </button>
                 ))}
 
-                <button type="button" onClick={openVoiceKey} className="w-full flex items-center gap-2 p-2 rounded-xl text-sm text-sky-200 hover:bg-white/10">
+                {!tryMode && <button type="button" onClick={openVoiceKey} className="w-full flex items-center gap-2 p-2 rounded-xl text-sm text-sky-200 hover:bg-white/10">
                   <KeyRound size={15} /> Gemini voice API key
-                </button>
+                </button>}
                 <div className="pt-1 border-t border-white/10">
                   <button
                     onClick={() => {
@@ -866,7 +874,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
           {/* Top Right: Web Search Grounding, Model badge & Return Button */}
           <div className="flex items-center gap-2.5">
             {/* Live Web Search Grounding Toggle */}
-            <button
+            {!tryMode && <button
               onClick={() => setUseWebSearch(!useWebSearch)}
               disabled={provider !== 'gemini'}
               className={`px-2.5 py-1 rounded-xl text-xs font-medium flex items-center gap-1.5 transition cursor-pointer border ${
@@ -878,7 +886,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
             >
               <Globe size={13} className={useWebSearch ? 'text-sky-300' : ''} />
               <span className="hidden sm:inline">Web Search</span>
-            </button>
+            </button>}
 
             {/* Back to Dashboard Button */}
             {onScrollToDashboard && (
@@ -979,7 +987,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
                         setInputMessage(msg.freeImagePrompt); setFiles([]); setCreateImage('free'); setToolError('');
                         toolsRef.current?.parentElement?.querySelector('textarea')?.focus();
                       }}>Edit and retry image</button>}
-                      {msg.isError && !msg.freeImagePrompt && msg.keyIssue && (
+                      {!tryMode && msg.isError && !msg.freeImagePrompt && msg.keyIssue && (
                         <button
                           onClick={() => setShowApiKeyModal(true)}
                           className="mt-2.5 px-3 py-1.5 bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 text-xs rounded-xl flex items-center gap-1.5 transition cursor-pointer"
@@ -1016,7 +1024,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
 
         {/* Input Bar */}
         <div className="p-4 border-t border-white/10 bg-black/35 shrink-0">
-          {isVoiceMode && <div role="status" className="mb-2 text-sm text-sky-200">Gemini Live &middot; {voiceStage}</div>}
+          {isVoiceMode && <div role="status" className="mb-2 text-sm text-sky-200">{tryMode ? 'Guest Talk' : 'Gemini Live'} &middot; {voiceStage}</div>}
           {createImage && <div role="status" className="mb-2 text-xs text-amber-200"><button onClick={() => setCreateImage(false)} className="mr-2 rounded-lg bg-amber-400/15 px-2 py-1" aria-label="Cancel image creation">Create image &times;</button>{createImage === 'free' ? 'Free text-to-image with Cloudflare FLUX. Daily limits apply.' : imageModeNotice(provider)}</div>}
           {files.length > 0 && <div className="mb-2 flex flex-wrap gap-1 text-xs text-sky-200">{files.map((file, i) =>
             <button key={i} aria-label={`Remove ${file.name}`} onClick={() => setFiles(files.filter((_, index) => index !== i))} className="max-w-full truncate rounded-lg bg-sky-400/10 px-2 py-1">{file.name} &times;</button>)}
@@ -1038,20 +1046,20 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
                 toolsRef.current.querySelector('button').focus();
               }
             }}>
-              <button type="button" disabled={isGenerating || !activeThread} aria-label={isVoiceMode ? 'End Gemini Live call' : 'Composer tools'}
+              <button type="button" disabled={isGenerating || !activeThread} aria-label={isVoiceMode ? 'End voice call' : 'Composer tools'}
                 aria-expanded={showTools} onClick={() => isVoiceMode ? toggleVoiceConversation() : setShowTools(!showTools)}
                 className="flex items-center gap-1 rounded-xl p-2 text-sky-200 hover:bg-white/10">
                 {isVoiceMode ? <MicOff size={17} /> : <Plus size={18} />}<span className="hidden text-xs sm:inline">{isVoiceMode ? 'End' : 'Tools'}</span>
               </button>
               {showTools && <div className="absolute bottom-full left-0 z-20 mb-2 grid w-52 gap-1 rounded-xl border border-white/15 bg-slate-900 p-2 text-left text-sm text-white shadow-xl [&>button]:flex [&>button]:items-center [&>button]:gap-2 [&>button]:rounded-lg [&>button]:p-2 [&>button:hover]:bg-white/10">
-                <button aria-label="Talk to Gemini Live" onClick={() => { setShowTools(false); toggleVoiceConversation(); }}><Mic size={16} />Talk</button>
-                <button onClick={() => { setShowTools(false); uploadRef.current.click(); }}><Paperclip size={16} />Attach files or images</button>
+                <button aria-label={tryMode ? 'Talk' : 'Talk to Gemini Live'} onClick={() => { setShowTools(false); toggleVoiceConversation(); }}><Mic size={16} />Talk</button>
+                {!tryMode && <button onClick={() => { setShowTools(false); uploadRef.current.click(); }}><Paperclip size={16} />Attach files or images</button>}
                 <button onClick={() => {
                   setShowTools(false);
                   if (files.length) { setToolError('Remove attachments to create a free image from text.'); return; }
                   setCreateImage('free'); setToolError('');
                 }}><ImageIcon size={16} />Create image (free)</button>
-                {provider === 'gemini' && <button onClick={() => {
+                {!tryMode && provider === 'gemini' && <button onClick={() => {
                   setShowTools(false);
                   try { validateFiles(files, provider, true); setCreateImage('paid'); setToolError(''); }
                   catch (error) { setToolError(error.message); }
@@ -1072,7 +1080,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
                 }
               }}
               placeholder={
-                !hasKey && createImage !== 'free'
+                !tryMode && !hasKey && createImage !== 'free'
                   ? 'Message Ginnie with free GroqCloud chat...'
                   : createImage ? 'Describe the image to create...' : `Ask ${activeCharacter.name}... (Press Enter to send, Shift+Enter for newline)`
               }
@@ -1093,7 +1101,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
         </div>
       </div>
 
-      {showVoiceKey && (
+      {!tryMode && showVoiceKey && (
         <div ref={voiceDialogRef} role="dialog" aria-modal="true" aria-label="Gemini voice API key" tabIndex={-1}
           className="fixed inset-0 z-[100000] flex items-center justify-center bg-black/75 p-4">
           <form className="w-full max-w-sm space-y-4 rounded-2xl bg-slate-900 p-5 text-white" onSubmit={event => {
@@ -1211,7 +1219,7 @@ function SignedInStudio({ effectiveUid, isActive, onScrollToDashboard }) {
       )}
 
       {/* ================= MODAL 2: API KEY SETUP ================= */}
-      {showApiKeyModal && (
+      {!tryMode && showApiKeyModal && (
         <div ref={keyDialogRef} role="dialog" aria-modal="true" aria-label="AI provider and API key" tabIndex={-1} className="fixed inset-0 z-[100000] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn">
           <div className="w-full max-w-md bg-[#121622] border border-white/15 rounded-3xl p-6 shadow-2xl space-y-4 text-center">
             <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-300 flex items-center justify-center mx-auto shadow-lg shadow-amber-500/10">

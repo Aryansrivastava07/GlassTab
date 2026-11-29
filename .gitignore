@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 .audit/
 .pages/
+.guest-dist/
+.wrangler/
 dist-ssr
 *.local
 *.pem

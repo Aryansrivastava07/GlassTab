@@ -1,3 +1,4 @@
+import { tryMode } from '../services/guestStudio';
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { auth } from '../firebase';
 import { onIdTokenChanged } from 'firebase/auth';
@@ -77,7 +78,7 @@ export const AuthProvider = ({ children }) => {
         }).catch(() => { if (isMounted && generation === version) setGoogleUser(null); });
         setCurrentUser(user);
         writeCachedAuthUser(user);
-        if (user?.uid && user.uid !== 'local_guest') {
+        if (!tryMode && user?.uid && user.uid !== 'local_guest') {
           fetchAndRestoreGeminiKeyFromCloud(user.uid).catch((err) => {
             console.warn('Auto-restore Gemini key warning:', err);
           });

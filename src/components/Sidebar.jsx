@@ -1,3 +1,4 @@
+import { tryMode } from '../services/guestStudio';
 import { WallpaperChoices, setWallpaperMode } from './DailyWallpaper';
 import { useState, useEffect, useCallback } from 'react';
 import { X, Plus, Heart, Trash2, RotateCcw, Check, User, ShieldCheck, Move, Copy, ExternalLink, Cloud, Film, Layers, KeyRound, Pencil, RefreshCw, CloudDownload, CloudUpload, Sliders, Grid, Zap, BookOpen, Search, Clock, Sparkles, Loader2, AlertCircle, Focus } from 'lucide-react';
@@ -219,7 +220,7 @@ const Sidebar = ({
     remoteSyncedAt: getCloudSyncMeta(effectiveUid)?.remoteSyncedAt || null,
   }));
   const [cloudinaryCfg, setCloudinaryCfg] = useState(() => getUserOnlyCloudinaryConfig() || { cloudName: '', uploadPreset: '' });
-  const [geminiApiKey, setGeminiApiKey] = useState(() => getGeminiApiKey());
+  const [geminiApiKey, setGeminiApiKey] = useState(() => tryMode ? '' : getGeminiApiKey());
 
   const refreshSyncTimestamps = useCallback(async (withSpinner = false) => {
     const localUpdatedAt = getCachedUserData(effectiveUid)?.updatedAt || null;
@@ -889,7 +890,7 @@ const Sidebar = ({
               </div>
 
               {/* Built-in Gemini AI Key for Custom Widgets */}
-              <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-3">
+              {!tryMode && <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-3">
                 <h4 className="text-sm font-semibold text-white flex items-center gap-2">
                   <KeyRound size={16} className="text-indigo-400" />
                   Gemini AI API Key (Widget Builder)
@@ -931,7 +932,7 @@ const Sidebar = ({
                     Save
                   </button>
                 </div>
-              </div>
+              </div>}
             </div>
           )}
 

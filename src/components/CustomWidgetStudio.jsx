@@ -1,3 +1,4 @@
+import { tryMode } from '../services/guestStudio';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import useDialogFocus from '../hooks/useDialogFocus';
@@ -96,7 +97,7 @@ const CustomWidgetStudio = ({
   const [code, setCode] = useState(CONFIRMED_DATA_SOURCES[0].defaultCode);
   const [previewKey, setPreviewKey] = useState(1);
 
-  const [geminiKey, setGeminiKey] = useState(() => getGeminiApiKey());
+  const [geminiKey, setGeminiKey] = useState(() => tryMode ? '' : getGeminiApiKey());
   const [showKeyInput, setShowKeyInput] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isPublishing, setIsPublishing] = useState(false);
@@ -871,14 +872,14 @@ const CustomWidgetStudio = ({
                       <Sparkles size={14} className="text-indigo-400" />
                       2. Prompt (Topic Query + Styling)
                     </span>
-                    <button
+                    {!tryMode && <button
                       type="button"
                       onClick={() => setShowKeyInput(!showKeyInput)}
                       className="text-[10px] text-indigo-300 hover:text-indigo-200 flex items-center gap-1 underline cursor-pointer"
                     >
                       <KeyRound size={10} />
                       {geminiKey ? 'Gemini Key Saved' : 'Set Gemini API Key'}
-                    </button>
+                    </button>}
                   </div>
 
                   {showKeyInput && (
@@ -930,7 +931,7 @@ const CustomWidgetStudio = ({
                       {copiedPrompt ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
                       <span>{copiedPrompt ? 'Prompt Copied!' : 'Copy Prompt'}</span>
                     </button>
-                    <button
+                    {!tryMode && <button
                       type="button"
                       disabled={isGenerating}
                       onClick={handleGenerateAI}
@@ -938,7 +939,7 @@ const CustomWidgetStudio = ({
                     >
                       <Sparkles size={13} />
                       <span>{isGenerating ? 'Generating...' : googleUser ? 'Generate with AI' : 'Sign in with Google to generate'}</span>
-                    </button>
+                    </button>}
                   </div>
                 </div>
 

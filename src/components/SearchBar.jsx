@@ -217,17 +217,17 @@ const SearchBar = ({ isDashboardActive = true }) => {
 
   useEffect(() => {
     const handleGlassUpdate = (e) => {
-      if (e.detail) {
-        setGlassTheme(e.detail);
-      }
+      setGlassTheme(e.detail || getGlassTheme());
     };
     const handleFeaturesUpdate = (e) => {
       setFeatures(e.detail || getStoredFeatures());
     };
     window.addEventListener('glassThemeUpdate', handleGlassUpdate);
+    window.addEventListener('landing_force_account_sync', handleGlassUpdate);
     window.addEventListener('landing_features_updated', handleFeaturesUpdate);
     return () => {
       window.removeEventListener('glassThemeUpdate', handleGlassUpdate);
+      window.removeEventListener('landing_force_account_sync', handleGlassUpdate);
       window.removeEventListener('landing_features_updated', handleFeaturesUpdate);
     };
   }, []);
@@ -662,7 +662,7 @@ const SearchBar = ({ isDashboardActive = true }) => {
             inputRef.current?.focus({ preventScroll: true });
             setIsDropdownOpen(true);
           }}
-          className="search-container compound-field rounded-full w-full h-full flex items-center relative"
+          className="search-container compound-field rounded-full w-full h-full flex items-center relative select-none"
           style={{
             ...getGlassStyleForPart(glassTheme.search),
             ...getTextStyleForPart(glassTheme.search),
@@ -716,7 +716,7 @@ const SearchBar = ({ isDashboardActive = true }) => {
               color: getTextStyleForPart(glassTheme.search).color,
               textShadow: getTextStyleForPart(glassTheme.search).textShadow,
             }}
-            className={`min-w-0 flex-1 h-full ${engine ? 'pl-2.5' : 'pl-3'} pr-2 text-base sm:text-lg bg-transparent border-none rounded-full focus:outline-none placeholder-gray-400`}
+            className={`min-w-0 flex-1 h-full ${engine ? 'pl-2.5' : 'pl-3'} pr-2 text-base sm:text-lg bg-transparent border-none rounded-full focus:outline-none placeholder-gray-400 select-text`}
           />
 
           {searchQuery && (
@@ -743,7 +743,7 @@ const SearchBar = ({ isDashboardActive = true }) => {
               textShadow: getTextStyleForPart(glassTheme.search).textShadow,
               borderColor: getMutedTextStyleForPart(glassTheme.search, 25).color,
             }}
-            className="mx-2 shrink-0 bg-white/10 px-3 sm:px-5 py-2 rounded-full hover:bg-white/20 transition-all duration-200 border text-sm font-medium cursor-pointer"
+            className="mx-2 shrink-0 bg-white/10 px-3 sm:px-5 py-2 rounded-full hover:bg-white/20 transition-all duration-200 border text-sm font-medium cursor-pointer select-none caret-transparent"
           >
             Search
           </button>

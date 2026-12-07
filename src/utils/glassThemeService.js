@@ -1,8 +1,24 @@
+import { notifyLocalSettingChanged } from './syncDirty';
+
 /**
  * Glass Theme Service
  * Manages independent blur levels, background RGB colors, opacities, and text color/contrast
  * for each prebuilt UI component: Search Box, Shortcuts (Speed Dial), and Favorites (Fav).
  */
+
+const resolveThemeUid = (uid) => {
+  if (uid) return uid;
+  try {
+    const raw = localStorage.getItem('landing_cached_auth_user');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.uid) return parsed.uid;
+    }
+  } catch {
+    // ignore
+  }
+  return 'local_guest';
+};
 
 export const DEFAULT_GLASS_THEME = {
   search: {
@@ -75,9 +91,9 @@ export const getLuminance = (hex) => {
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
 };
 
-const THEME_STORAGE_KEY = (uid) => `landing_glass_theme_${uid || 'local_guest'}`;
+const THEME_STORAGE_KEY = (uid) => `landing_glass_theme_${resolveThemeUid(uid)}`;
 
-export const getGlassTheme = (uid = 'local_guest') => {
+export const getGlassTheme = (uid) => {
   try {
     const raw = localStorage.getItem(THEME_STORAGE_KEY(uid));
     if (raw) {
@@ -138,7 +154,7 @@ export const applyCssVariables = (theme) => {
   });
 };
 
-export const saveGlassTheme = (uid = 'local_guest', newTheme) => {
+export const saveGlassTheme = (uid, newTheme) => {
   try {
     const favConfig = newTheme.favorites || newTheme.shortcuts || DEFAULT_GLASS_THEME.favorites;
     const widgetsConfig = newTheme.widgets || DEFAULT_GLASS_THEME.widgets;
@@ -152,6 +168,7 @@ export const saveGlassTheme = (uid = 'local_guest', newTheme) => {
     localStorage.setItem(THEME_STORAGE_KEY(uid), JSON.stringify(themeToSave));
     applyCssVariables(themeToSave);
     window.dispatchEvent(new CustomEvent('glassThemeUpdate', { detail: themeToSave }));
+    notifyLocalSettingChanged('glassTheme');
   } catch (err) {
     console.error('Failed to save glass theme:', err);
   }

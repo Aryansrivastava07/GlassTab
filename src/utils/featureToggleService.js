@@ -1,3 +1,5 @@
+import { notifyLocalSettingChanged } from './syncDirty';
+
 /**
  * Feature Toggle & Performance Service
  * Manages Lite Mode (low-spec PC optimizations), Standby/Reading Mode,
@@ -84,6 +86,7 @@ export const saveStoredFeatures = (newFeatures) => {
     applyLiteModeCss(Boolean(merged.liteMode));
     applyAccessibilityCss(merged);
     window.dispatchEvent(new CustomEvent('landing_features_updated', { detail: merged }));
+    notifyLocalSettingChanged('features');
     return merged;
   } catch (err) {
     console.error('Failed to save features config:', err);

@@ -1,6 +1,7 @@
 import { getGeminiApiKey } from './aiWidgetService';
+import { notifyLocalSettingChanged } from '../utils/syncDirty';
 
-const CUSTOM_CHARACTERS_STORAGE_KEY = 'landing_ai_custom_characters';
+export const CUSTOM_CHARACTERS_STORAGE_KEY = 'landing_ai_custom_characters';
 const CHAT_THREADS_STORAGE_KEY = 'landing_ai_chat_threads';
 
 export const hasConfiguredGeminiKey = () => {
@@ -66,6 +67,7 @@ export const saveCustomCharacter = (char) => {
   ];
   try {
     localStorage.setItem(CUSTOM_CHARACTERS_STORAGE_KEY, JSON.stringify(next));
+    notifyLocalSettingChanged('aiCharacters');
   } catch (e) {
     console.error('Failed to save custom character:', e);
   }
@@ -77,6 +79,7 @@ export const deleteCustomCharacter = (id) => {
   const next = current.filter((c) => c.id !== id);
   try {
     localStorage.setItem(CUSTOM_CHARACTERS_STORAGE_KEY, JSON.stringify(next));
+    notifyLocalSettingChanged('aiCharacters');
   } catch (e) {
     console.error('Failed to delete custom character:', e);
   }

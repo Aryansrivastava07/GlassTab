@@ -222,7 +222,7 @@ html.lite-mode * {
 @media (forced-colors: active) {
   .compound-field:has(> :is(input, textarea):focus-visible) { outline-color: Highlight; }
 }
-button, [role="button"] { min-width: 24px; min-height: 24px; }
+button, [role="button"] { min-width: 24px; min-height: 24px; user-select: none; -webkit-user-select: none; caret-color: transparent; }
 input[type="checkbox"], input[type="radio"] { accent-color: #38bdf8; }
 label:has(input[type="file"]:focus-visible) { outline: 3px solid #7dd3fc; outline-offset: 3px; }
 .skip-link {

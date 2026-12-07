@@ -239,34 +239,42 @@ const SpeedDials = ({ onCountChange }) => {
         {speedDials.filter(item => !item.folder).map((item) => (
           <div
             key={item.id}
-            className="flex flex-col items-center justify-center p-1.5 rounded-xl hover:bg-white/10 transition-all duration-200 group/item relative cursor-pointer w-16 sm:w-20"
+            className="group/item relative w-16 sm:w-20 flex"
           >
-            <a href={item.url} draggable onDragStart={e => e.dataTransfer.setData('application/x-glasstab-dial', String(item.id))}
-              onDragOver={e => e.preventDefault()} onDrop={e => dropShortcut(e, item)} aria-label={`Open ${item.name}`} className="flex flex-col items-center rounded-lg">
-            {/* Icon Tile */}
-            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl bg-black/40 border border-white/15 flex items-center justify-center shadow-md group-hover/item:scale-105 group-hover/item:border-white/35 group-hover/item:shadow-blue-500/20 group-hover/item:shadow-lg transition-all duration-200 overflow-hidden">
-              <SiteThumbnail
-                logo={item.logo}
-                name={item.name}
-                url={item.url}
-                className="w-7 h-7 sm:w-8 sm:h-8"
-              />
-            </div>
-
-            {/* Name with custom text contrast */}
-            <p
-              className="text-[11px] sm:text-xs font-medium mt-1 truncate max-w-[64px] sm:max-w-[76px] text-center tracking-tight transition-colors"
-              style={getTextStyleForPart(glassTheme.speedDial)}
+            <a
+              href={item.url}
+              draggable
+              onDragStart={e => e.dataTransfer.setData('application/x-glasstab-dial', String(item.id))}
+              onDragOver={e => e.preventDefault()}
+              onDrop={e => dropShortcut(e, item)}
+              aria-label={`Open ${item.name}`}
+              className="flex w-full flex-col items-center justify-center p-1.5 rounded-xl hover:bg-white/10 transition-all duration-200 cursor-pointer"
             >
-              {item.name}
-            </p>
+              {/* Icon Tile */}
+              <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl bg-black/40 border border-white/15 flex items-center justify-center shadow-md group-hover/item:scale-105 group-hover/item:border-white/35 group-hover/item:shadow-blue-500/20 group-hover/item:shadow-lg transition-all duration-200 overflow-hidden">
+                <SiteThumbnail
+                  logo={item.logo}
+                  name={item.name}
+                  url={item.url}
+                  className="w-7 h-7 sm:w-8 sm:h-8"
+                />
+              </div>
+
+              {/* Name with custom text contrast */}
+              <p
+                className="text-[11px] sm:text-xs font-medium mt-1 truncate max-w-[64px] sm:max-w-[76px] text-center tracking-tight transition-colors"
+                style={getTextStyleForPart(glassTheme.speedDial)}
+              >
+                {item.name}
+              </p>
             </a>
 
             {/* Delete button */}
             <button
+              type="button"
               onClick={(e) => handleDeleteItem(e, item.id)}
               aria-label={`Delete ${item.name} shortcut`}
-              className="absolute -top-1 -right-1 w-5 h-5 bg-red-500 hover:bg-red-600 text-white rounded-full flex items-center justify-center opacity-0 group-hover/item:opacity-100 group-focus-within/item:opacity-100 transition-opacity shadow-lg cursor-pointer"
+              className="absolute -top-1 -right-1 w-5 h-5 bg-red-500 hover:bg-red-600 text-white rounded-full flex items-center justify-center opacity-0 pointer-events-none group-hover/item:opacity-100 group-hover/item:pointer-events-auto group-focus-within/item:opacity-100 group-focus-within/item:pointer-events-auto transition-opacity shadow-lg cursor-pointer"
               title="Delete shortcut"
             >
               <X size={11} />

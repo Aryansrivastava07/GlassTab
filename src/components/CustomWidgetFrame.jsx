@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Pencil, Trash2 } from 'lucide-react';
+import { notifyLocalSettingChanged } from '../utils/syncDirty';
 
 const getWidgetStorageKey = (widgetId) => `landing_widget_store_${widgetId}`;
 
@@ -17,6 +18,7 @@ const writeWidgetStorageKey = (widgetId, key, value) => {
     const existing = readWidgetStorage(widgetId);
     existing[key] = value;
     localStorage.setItem(getWidgetStorageKey(widgetId), JSON.stringify(existing));
+    notifyLocalSettingChanged('customWidgetStore');
   } catch (err) {
     console.warn('Widget local storage write failed:', err);
   }
@@ -304,9 +306,16 @@ const CustomWidgetFrame = ({
     };
 
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
+    const handleForceSync = () => {
+      if (sandboxReady) sendInit();
+    };
+    window.addEventListener('landing_force_account_sync', handleForceSync);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      window.removeEventListener('landing_force_account_sync', handleForceSync);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [widget.id]);
+  }, [widget.id, sandboxReady]);
 
   // Re-initialize whenever code changes
   useEffect(() => {

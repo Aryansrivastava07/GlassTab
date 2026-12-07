@@ -1,7 +1,7 @@
 import { tryMode } from '../services/guestStudio';
 import { WallpaperChoices, setWallpaperMode } from './DailyWallpaper';
 import { useState, useEffect, useCallback } from 'react';
-import { X, Plus, Heart, Trash2, RotateCcw, Check, User, ShieldCheck, Move, Copy, ExternalLink, Cloud, Film, Layers, KeyRound, Pencil, RefreshCw, CloudDownload, CloudUpload, Sliders, Grid, Zap, BookOpen, Search, Clock, Sparkles, Loader2, AlertCircle, Focus } from 'lucide-react';
+import { X, Plus, Heart, Trash2, RotateCcw, Check, User, ShieldCheck, Move, Copy, ExternalLink, Cloud, Film, Layers, KeyRound, Pencil, RefreshCw, CloudDownload, CloudUpload, Sliders, Grid, Zap, BookOpen, Search, Clock, Sparkles, Loader2, AlertCircle, Focus, Monitor, Clipboard } from 'lucide-react';
 import { SiteThumbnail } from '../utils/thumbnailHelper';
 import { useAuth } from '../context/AuthContext';
 import { 
@@ -23,11 +23,19 @@ import {
   getCloudSyncMeta,
   SYNC_STATUS_EVENT
 } from '../services/databaseService';
+import {
+  AUTO_SYNC_OPTIONS,
+  AUTO_SYNC_EVENT,
+  getAutoSyncConfig,
+  saveAutoSyncConfig,
+  runAutoSyncCycle,
+} from '../services/autoSyncService';
 import { getCachedUserData, updateCachedWallpaper } from '../utils/cacheService';
 import {
   saveMediaLocalFirst,
   deleteMediaEverywhere,
   detectMediaType,
+  normalizeMediaFile,
   MAX_WALLPAPER_BYTES,
   getUserOnlyCloudinaryConfig,
   saveCloudinaryConfig,
@@ -221,6 +229,26 @@ const Sidebar = ({
   }));
   const [cloudinaryCfg, setCloudinaryCfg] = useState(() => getUserOnlyCloudinaryConfig() || { cloudName: '', uploadPreset: '' });
   const [geminiApiKey, setGeminiApiKey] = useState(() => tryMode ? '' : getGeminiApiKey());
+  const [autoSync, setAutoSync] = useState(() => getAutoSyncConfig(effectiveUid));
+
+  useEffect(() => {
+    if (tryMode) return;
+    const syncKeyField = () => setGeminiApiKey(getGeminiApiKey());
+    syncKeyField();
+    window.addEventListener('landing_gemini_key_changed', syncKeyField);
+    return () => window.removeEventListener('landing_gemini_key_changed', syncKeyField);
+  }, []);
+
+  useEffect(() => {
+    setAutoSync(getAutoSyncConfig(effectiveUid));
+    const handleAutoSyncEvent = (e) => {
+      if (!e.detail?.userId || e.detail.userId === effectiveUid) {
+        setAutoSync(getAutoSyncConfig(effectiveUid));
+      }
+    };
+    window.addEventListener(AUTO_SYNC_EVENT, handleAutoSyncEvent);
+    return () => window.removeEventListener(AUTO_SYNC_EVENT, handleAutoSyncEvent);
+  }, [effectiveUid]);
 
   const refreshSyncTimestamps = useCallback(async (withSpinner = false) => {
     const localUpdatedAt = getCachedUserData(effectiveUid)?.updatedAt || null;
@@ -256,10 +284,23 @@ const Sidebar = ({
     }
     const handleSyncMetaChanged = (e) => {
       if (e.detail?.userId === effectiveUid) {
-        setSyncInfo((prev) => ({
-          ...prev,
-          localUpdatedAt: getCachedUserData(effectiveUid)?.updatedAt || prev.localUpdatedAt,
-        }));
+        const localUpdatedAt = getCachedUserData(effectiveUid)?.updatedAt || null;
+        if (e.detail?.meta) {
+          setSyncInfo((prev) => ({
+            ...prev,
+            hasRemote: true,
+            localUpdatedAt: localUpdatedAt || prev.localUpdatedAt,
+            remoteUpdatedAt: e.detail.meta.baseCloudUpdatedAt || prev.remoteUpdatedAt,
+            remoteSyncedAt: e.detail.meta.remoteSyncedAt || prev.remoteSyncedAt,
+            status: 'in_sync',
+          }));
+        } else {
+          setSyncInfo((prev) => ({
+            ...prev,
+            localUpdatedAt: localUpdatedAt || prev.localUpdatedAt,
+            status: prev.status === 'cloud_newer' ? 'diverged' : prev.hasRemote ? 'local_newer' : prev.status,
+          }));
+        }
       }
     };
     window.addEventListener(SYNC_STATUS_EVENT, handleSyncMetaChanged);
@@ -399,17 +440,14 @@ const Sidebar = ({
     showNotice('Wallpaper updated!');
   };
 
-  const handleFileUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
+  const applyWallpaperFile = async (rawFile, successLabel = null) => {
+    if (!rawFile) return;
     const wallpaperId = `wp_${Date.now()}`;
     setUploadingWallpaper(true);
     try {
-      // 1. Generate lightweight replica thumbnail (< 3KB) for 0ms blur-up on reload
+      const file = await normalizeMediaFile(rawFile);
       const thumbnail = await generateFileThumbnail(file, 64, 36);
 
-      // 2. Store full image or video immediately in IndexedDB (instant playback!)
       const localRes = await saveMediaLocalFirst({
         uid: effectiveUid,
         file,
@@ -445,15 +483,105 @@ const Sidebar = ({
       });
 
       showNotice(
-        !isGuest
-          ? `${localRes.mediaType === 'video' ? 'Video' : 'Image'} saved locally! Click Push to Cloud to sync.`
-          : `${localRes.mediaType === 'video' ? 'Video' : 'Image'} saved to local DB!`
+        successLabel ||
+          (!isGuest
+            ? `${localRes.mediaType === 'video' ? 'Video' : 'Image'} saved locally! Click Push to Cloud to sync.`
+            : `${localRes.mediaType === 'video' ? 'Video' : 'Image'} saved to local DB!`)
       );
     } catch (err) {
-      alert(err.message || 'Failed to upload wallpaper');
+      showNotice(err.message || 'Failed to apply wallpaper');
     } finally {
       setUploadingWallpaper(false);
-      e.target.value = '';
+    }
+  };
+
+  const handleFileUpload = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await applyWallpaperFile(file);
+  };
+
+  const handlePasteDesktopWallpaper = async () => {
+    if (!navigator.clipboard?.read) {
+      showNotice('Clipboard image read unavailable here — copy an image or choose a file instead');
+      return;
+    }
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imageType = item.types.find((t) => t.startsWith('image/'));
+        if (imageType) {
+          const blob = await item.getType(imageType);
+          const ext = imageType.split('/')[1] || 'png';
+          const file = new File([blob], `desktop-wallpaper.${ext}`, { type: imageType });
+          await applyWallpaperFile(file, 'Desktop wallpaper pasted & applied!');
+          return;
+        }
+      }
+      showNotice('No image found in clipboard. Copy an image first.');
+    } catch (err) {
+      showNotice(err?.name === 'NotAllowedError' ? 'Clipboard permission denied' : 'Could not read image from clipboard');
+    }
+  };
+
+  const handleCaptureDesktopWallpaper = async () => {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      showNotice('Screen capture is not supported in this browser');
+      return;
+    }
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { displaySurface: 'monitor' },
+        audio: false,
+      });
+      const track = stream.getVideoTracks()[0];
+      if (!track) throw new Error('No video track selected');
+
+      const video = document.createElement('video');
+      video.srcObject = stream;
+      video.muted = true;
+      await video.play();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const width = video.videoWidth || 1920;
+      const height = video.videoHeight || 1080;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, width, height);
+
+      track.stop();
+      stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+
+      const blob = await new Promise((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/webp', 0.92)
+      );
+      if (!blob) throw new Error('Failed to encode captured frame');
+      const file = new File([blob], 'desktop-capture.webp', { type: 'image/webp' });
+      await applyWallpaperFile(file, 'Desktop screen frame captured as wallpaper!');
+    } catch (err) {
+      if (err?.name !== 'AbortError' && err?.name !== 'NotAllowedError') {
+        showNotice(err?.message || 'Screen capture failed');
+      }
+    } finally {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+    }
+  };
+
+  const WINDOWS_WALLPAPER_PATH = '%APPDATA%\\Microsoft\\Windows\\Themes\\TranscodedWallpaper';
+
+  const handleCopyWindowsWallpaperPath = async () => {
+    try {
+      await navigator.clipboard.writeText(WINDOWS_WALLPAPER_PATH);
+      showNotice('Windows wallpaper path copied! Paste it into the file picker.');
+    } catch {
+      showNotice('Copy path: ' + WINDOWS_WALLPAPER_PATH);
     }
   };
 
@@ -662,7 +790,7 @@ const Sidebar = ({
               <section className="rounded-xl border border-white/10 bg-white/5 p-4 space-y-3">
                 <h4 className="text-sm font-semibold">Wallpaper rotation</h4>
                 <WallpaperChoices />
-                <p className="text-xs text-slate-300">Daily photo rotates through landscapes. Daily motion brings rolling waves and moving reflections, with a new seascape each day.</p>
+                <p className="text-xs text-slate-300">Daily photo rotates through landscapes. Daily motion cycles through animated scenes each day — ocean waves, northern lights, fireflies, cosmos, rain ripples, embers, and snowfall.</p>
               </section>
               {/* Upload local image or video */}
               <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-3">
@@ -688,6 +816,65 @@ const Sidebar = ({
                     className="sr-only"
                   />
                 </label>
+              </div>
+
+              {/* Copy Desktop Wallpaper */}
+              <div className="p-4 bg-white/5 border border-white/10 rounded-xl space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-sm font-semibold flex items-center gap-2">
+                    <Monitor size={16} className="text-sky-400" />
+                    Copy Desktop Wallpaper
+                  </h4>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-sky-500/20 text-sky-200 border border-sky-400/30">
+                    Windows / OS
+                  </span>
+                </div>
+                <p className="text-xs text-gray-400 leading-relaxed">
+                  Browser security blocks automatic OS file access. Copy the Windows wallpaper path below and select it in the file picker, paste an image from clipboard, or capture your screen.
+                </p>
+                <div className="flex items-center gap-1.5 p-2 rounded-lg bg-black/40 border border-white/10 text-[10px] font-mono text-gray-300">
+                  <span className="truncate flex-1 select-all">{WINDOWS_WALLPAPER_PATH}</span>
+                  <button
+                    type="button"
+                    onClick={handleCopyWindowsWallpaperPath}
+                    className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-white text-[10px] font-sans font-medium flex items-center gap-1 shrink-0 cursor-pointer"
+                    title="Copy Windows desktop wallpaper path"
+                  >
+                    <Copy size={11} />
+                    <span>Copy Path</span>
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <label className={`py-2 px-2.5 ${uploadingWallpaper ? 'bg-sky-700/60 cursor-wait' : 'bg-sky-600/85 hover:bg-sky-500 cursor-pointer'} text-white text-[11px] font-semibold rounded-lg text-center transition flex items-center justify-center gap-1.5`}>
+                    <Monitor size={13} />
+                    <span>Pick Desktop File</span>
+                    <input
+                      type="file"
+                      disabled={uploadingWallpaper}
+                      onChange={handleFileUpload}
+                      className="sr-only"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={uploadingWallpaper}
+                    onClick={handlePasteDesktopWallpaper}
+                    className="py-2 px-2.5 bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white text-[11px] font-medium rounded-lg transition flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Clipboard size={13} />
+                    <span>Paste Image</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={uploadingWallpaper}
+                    onClick={handleCaptureDesktopWallpaper}
+                    className="py-2 px-2.5 bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white text-[11px] font-medium rounded-lg transition flex items-center justify-center gap-1.5 cursor-pointer"
+                    title="Minimize or pick another monitor to capture your desktop background"
+                  >
+                    <Monitor size={13} />
+                    <span>Capture Screen</span>
+                  </button>
+                </div>
               </div>
 
               {/* Paste image or video URL */}
@@ -1465,8 +1652,76 @@ const Sidebar = ({
                         </div>
 
                         <p className="text-[11px] text-gray-400 leading-relaxed">
-                          Edits stay local until you <strong className="text-gray-200">Pull</strong> from Firebase or <strong className="text-gray-200">Push</strong> this browser&apos;s snapshot.
+                          Syncs todos, notes, vault, shortcuts, layout, wallpaper, performance &amp; accessibility stats, glass theme, clock, focus, custom widgets &amp; API keys (AI Studio chats stay local).
                         </p>
+
+                        {/* Auto Sync Toggle & Frequency Slider */}
+                        <div className="p-3 rounded-xl bg-black/30 border border-white/10 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <span className="text-xs font-semibold text-white block">Auto Sync</span>
+                              <span className="text-[10px] text-gray-400">
+                                {autoSync.enabled
+                                  ? `Active • ${(AUTO_SYNC_OPTIONS[autoSync.stepIndex] || AUTO_SYNC_OPTIONS[0]).label}`
+                                  : 'Manual Pull / Push only'}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={autoSync.enabled}
+                              aria-label="Auto sync"
+                              onClick={() => {
+                                const next = saveAutoSyncConfig(effectiveUid, { enabled: !autoSync.enabled });
+                                setAutoSync(next);
+                                if (next.enabled) {
+                                  runAutoSyncCycle(effectiveUid);
+                                  showNotice(`Auto Sync enabled (${(AUTO_SYNC_OPTIONS[next.stepIndex] || AUTO_SYNC_OPTIONS[0]).label})`);
+                                } else {
+                                  showNotice('Auto Sync turned off');
+                                }
+                              }}
+                              className={`relative inline-flex h-5 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none ${
+                                autoSync.enabled ? 'bg-emerald-500' : 'bg-white/20'
+                              }`}
+                            >
+                              <span
+                                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition duration-200 ${
+                                  autoSync.enabled ? 'translate-x-5' : 'translate-x-0'
+                                }`}
+                              />
+                            </button>
+                          </div>
+
+                          <div className={`space-y-1.5 transition-opacity ${autoSync.enabled ? 'opacity-100' : 'opacity-50'}`}>
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-gray-300 font-medium">Sync frequency</span>
+                              <span className="px-1.5 py-0.5 rounded bg-blue-500/20 border border-blue-400/30 text-blue-200 font-mono">
+                                {(AUTO_SYNC_OPTIONS[autoSync.stepIndex] || AUTO_SYNC_OPTIONS[0]).label}
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              aria-label="Auto sync interval"
+                              min={0}
+                              max={AUTO_SYNC_OPTIONS.length - 1}
+                              step={1}
+                              value={autoSync.stepIndex}
+                              onChange={(e) => {
+                                const idx = Number(e.target.value);
+                                const next = saveAutoSyncConfig(effectiveUid, { stepIndex: idx });
+                                setAutoSync(next);
+                              }}
+                              className="w-full h-1.5 bg-white/15 rounded-lg appearance-none cursor-pointer accent-emerald-400"
+                            />
+                            <div className="flex justify-between text-[10px] text-gray-400 select-none font-mono">
+                              <span>Auto</span>
+                              <span>5h</span>
+                              <span>30m</span>
+                              <span>1m</span>
+                            </div>
+                          </div>
+                        </div>
 
                         <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-black/30 border border-white/10 text-[10px]">
                           <div>

@@ -212,8 +212,20 @@ const NotesModal = ({ isOpen, onClose }) => {
       }
     });
 
+    const handleForceSync = (e) => {
+      if (e.detail?.userId === effectiveUid && e.detail?.userData) {
+        const d = e.detail.userData;
+        setTodos(Array.isArray(d.todos) ? d.todos : []);
+        setNotes(Array.isArray(d.notes) ? d.notes : []);
+        setVaultPinHash(d.vaultPinHash || null);
+        setVaultNotes(Array.isArray(d.vaultNotes) ? d.vaultNotes : []);
+      }
+    };
+    window.addEventListener('landing_force_account_sync', handleForceSync);
+
     return () => {
       unsubscribe();
+      window.removeEventListener('landing_force_account_sync', handleForceSync);
     };
   }, [effectiveUid, isOpen]);
 

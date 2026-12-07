@@ -16,13 +16,83 @@ import {
 } from '../utils/cacheService';
 import { getLocalMedia } from '../utils/localMediaDb';
 import { syncMediaToCloud } from './mediaService';
+import { getStoredFeatures, saveStoredFeatures } from '../utils/featureToggleService';
+import { getGlassTheme, saveGlassTheme } from '../utils/glassThemeService';
+import { getClockPreferences, saveAllClockPreferences } from '../utils/clockPreferences';
+import { getWallpaperMode, setWallpaperMode } from '../components/DailyWallpaper';
+import { getAiSettings, saveAiSettings } from './aiProviderService';
+import { getCustomCharacters, CUSTOM_CHARACTERS_STORAGE_KEY } from './aiChatService';
+import { pushAllApiKeysToCloud, pullAllApiKeysFromCloud } from './secureKeyService';
+import { runWithoutDirtyTracking } from '../utils/syncDirty';
 
-// Local reactive event dispatchers for instant 0ms UI updates across components (manual cloud sync only)
+// Local reactive event dispatchers for instant 0ms UI updates across components (manual & configurable auto cloud sync)
 const GUEST_DISPATCH_EVENT = 'landing_page_guest_data_changed';
 const LOCAL_DISPATCH_EVENT = 'landing_page_local_data_changed';
 export const SYNC_STATUS_EVENT = 'landing_cloud_sync_meta_changed';
 
 const CLOUD_SYNC_META_KEY = (uid) => `landing_cloud_sync_meta_${uid}`;
+const USER_DATA_CACHE_KEY = (uid) => `landing_page_cache_user_data_${uid}`;
+const WIDGET_STORE_PREFIX = 'landing_widget_store_';
+
+const sanitizeForFirestore = (value) => {
+    if (value === undefined) return null;
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+        return value.map((item) => (item === undefined ? null : sanitizeForFirestore(item)));
+    }
+    const clean = {};
+    for (const [k, v] of Object.entries(value)) {
+        if (v !== undefined) {
+            clean[k] = sanitizeForFirestore(v);
+        }
+    }
+    return clean;
+};
+
+const readCustomWidgetStores = (customWidgets = []) => {
+    const stores = {};
+    try {
+        const ids = new Set((Array.isArray(customWidgets) ? customWidgets : []).map((w) => w?.id).filter(Boolean));
+        for (let i = 0; i < localStorage.length; i += 1) {
+            const key = localStorage.key(i);
+            if (key && key.startsWith(WIDGET_STORE_PREFIX)) {
+                ids.add(key.slice(WIDGET_STORE_PREFIX.length));
+            }
+        }
+        for (const id of ids) {
+            const raw = localStorage.getItem(`${WIDGET_STORE_PREFIX}${id}`);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') {
+                    stores[id] = parsed;
+                }
+            }
+        }
+    } catch {
+        // ignore
+    }
+    return stores;
+};
+
+const readDailyFocus = (userId) => {
+    try {
+        const raw = localStorage.getItem(`glasstab_focus_${userId || 'local_guest'}`);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+        return null;
+    }
+};
+
+const readWidgetDragEnabled = () => {
+    try {
+        const raw = localStorage.getItem('landing_widget_drag_enabled');
+        return raw !== null ? Boolean(JSON.parse(raw)) : false;
+    } catch {
+        return false;
+    }
+};
 
 const notifyLocalListeners = (userId, data) => {
     if (typeof window === 'undefined') return;
@@ -115,6 +185,23 @@ export const getOrSeedLocalData = (userId) => {
     return cached;
 };
 
+// Stamp updatedAt on local user data when standalone settings/keys change so sync status & auto-sync detect it
+export const touchLocalUserData = (userId) => {
+    const uid = userId || 'local_guest';
+    const existing = getOrSeedLocalData(uid);
+    const now = new Date().toISOString();
+    const updated = { ...existing, updatedAt: now };
+    updateCachedUserData(uid, { updatedAt: now });
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+            new CustomEvent(SYNC_STATUS_EVENT, {
+                detail: { userId: uid, updatedAt: now }
+            })
+        );
+    }
+    return updated;
+};
+
 // Local-only initialization: returns local DB immediately without auto-pulling or auto-pushing Firebase
 export const initializeUserData = async (userId) => {
     return getOrSeedLocalData(userId || 'local_guest');
@@ -124,7 +211,7 @@ export const getUserData = async (userId) => {
     return initializeUserData(userId);
 };
 
-// Add speed dial (local only + stamps updatedAt; pushed only when user clicks Push)
+// Add speed dial (local only + stamps updatedAt; pushed on manual Push or Auto-Sync)
 export const addSpeedDial = async (userId, speedDial) => {
     const uid = userId || 'local_guest';
     const data = getOrSeedLocalData(uid);
@@ -202,7 +289,7 @@ export const deleteFavorite = async (userId, favoriteId) => {
     notifyLocalListeners(uid, updated);
 };
 
-// Update wallpaper (local only + stamps updatedAt; never pushes automatically)
+// Update wallpaper (local only + stamps updatedAt; never pushes automatically unless auto-sync is on)
 export const updateWallpaper = async (userId, wallpaperUrl, extraMeta = {}) => {
     const uid = userId || 'local_guest';
     const data = getOrSeedLocalData(uid);
@@ -219,7 +306,7 @@ export const updateWallpaper = async (userId, wallpaperUrl, extraMeta = {}) => {
     notifyLocalListeners(uid, updated);
 };
 
-// Update user data (local only + stamps updatedAt; never pushes automatically)
+// Update user data (local only + stamps updatedAt)
 export const updateUserData = async (userId, userData) => {
     const uid = userId || 'local_guest';
     const existing = getOrSeedLocalData(uid);
@@ -235,9 +322,7 @@ export const updateUserData = async (userId, userData) => {
     return merged;
 };
 
-// Local-only reactive subscription: emits cached local DB and listens to local updates + manual Pulls.
-// Intentionally does NOT attach an automatic Firestore onSnapshot listener so changes on another
-// browser never overwrite or affect this browser until the user explicitly clicks Pull.
+// Local-only reactive subscription: emits cached local DB and listens to local updates, cross-tab storage, and manual Pulls.
 export const subscribeToUserData = (userId, callback) => {
     const uid = userId || 'local_guest';
 
@@ -245,19 +330,33 @@ export const subscribeToUserData = (userId, callback) => {
     let lastSerialized = JSON.stringify(initial);
     callback(initial);
 
-    const localHandler = (e) => {
-        if (e.detail?.userId === uid && e.detail?.data) {
-            const nextStr = JSON.stringify(e.detail.data);
-            if (nextStr !== lastSerialized) {
-                lastSerialized = nextStr;
-                callback(e.detail.data);
-            }
+    const emitIfChanged = (nextData) => {
+        if (!nextData) return;
+        const nextStr = JSON.stringify(nextData);
+        if (nextStr !== lastSerialized) {
+            lastSerialized = nextStr;
+            callback(nextData);
         }
     };
+
+    const localHandler = (e) => {
+        if (e.detail?.userId === uid && e.detail?.data) {
+            emitIfChanged(e.detail.data);
+        }
+    };
+
+    const storageHandler = (e) => {
+        if (e.key === USER_DATA_CACHE_KEY(uid)) {
+            emitIfChanged(getCachedUserData(uid));
+        }
+    };
+
     window.addEventListener(LOCAL_DISPATCH_EVENT, localHandler);
+    window.addEventListener('storage', storageHandler);
 
     return () => {
         window.removeEventListener(LOCAL_DISPATCH_EVENT, localHandler);
+        window.removeEventListener('storage', storageHandler);
     };
 };
 
@@ -349,8 +448,10 @@ export const checkCloudSyncStatus = async (userId) => {
 };
 
 /**
- * Manual PULL: Fetch synced Firebase snapshot from server and apply it into local storage
- * (overwrites local fields, widgetLayout, customWidgets, speed dials, favorites, notes, wallpaper).
+ * Manual / Auto PULL: Fetch synced Firebase snapshot from server and apply it into local storage
+ * (overwrites local todos, notes, vault, speed dials, favorites, wallpaper, performance/accessibility stats,
+ * glass theme, clock preferences, daily focus, custom widgets & stores, weather city, AI settings/characters, and encrypted API keys).
+ * AI Studio chat threads stay local.
  */
 export const pullFromAccount = async (userId) => {
     if (!userId || userId === 'local_guest') {
@@ -373,23 +474,88 @@ export const pullFromAccount = async (userId) => {
     const merged = {
         ...DEFAULT_GUEST_DATA,
         ...remoteData,
+        speedDials: Array.isArray(remoteData.speedDials) ? remoteData.speedDials : DEFAULT_GUEST_DATA.speedDials,
+        favorites: Array.isArray(remoteData.favorites) ? remoteData.favorites : DEFAULT_GUEST_DATA.favorites,
+        todos: Array.isArray(remoteData.todos) ? remoteData.todos : [],
+        notes: Array.isArray(remoteData.notes) ? remoteData.notes : [],
+        vaultNotes: Array.isArray(remoteData.vaultNotes) ? remoteData.vaultNotes : [],
+        customWidgets: Array.isArray(remoteData.customWidgets) ? remoteData.customWidgets : [],
         updatedAt: remoteTs,
     };
 
     cacheUserData(userId, merged);
 
-    try {
-        if (merged.widgetLayout && typeof merged.widgetLayout === 'object') {
-            localStorage.setItem(
-                `landing_widget_layout_${userId}`,
-                JSON.stringify(merged.widgetLayout)
-            );
-        } else {
-            localStorage.removeItem(`landing_widget_layout_${userId}`);
+    runWithoutDirtyTracking(() => {
+        try {
+            if (merged.widgetLayout && typeof merged.widgetLayout === 'object') {
+                localStorage.setItem(
+                    `landing_widget_layout_${userId}`,
+                    JSON.stringify(merged.widgetLayout)
+                );
+            } else {
+                localStorage.removeItem(`landing_widget_layout_${userId}`);
+            }
+
+            if (typeof remoteData.widgetDragEnabled === 'boolean') {
+                localStorage.setItem('landing_widget_drag_enabled', JSON.stringify(remoteData.widgetDragEnabled));
+            }
+
+            if (remoteData.features && typeof remoteData.features === 'object') {
+                saveStoredFeatures(remoteData.features);
+            }
+
+            if (remoteData.glassTheme && typeof remoteData.glassTheme === 'object') {
+                saveGlassTheme(userId, remoteData.glassTheme);
+            }
+
+            if (remoteData.clockPreferences && typeof remoteData.clockPreferences === 'object') {
+                saveAllClockPreferences(remoteData.clockPreferences);
+            }
+
+            if (typeof remoteData.wallpaperMode === 'string') {
+                setWallpaperMode(remoteData.wallpaperMode);
+            }
+
+            const focusKey = `glasstab_focus_${userId}`;
+            if (remoteData.dailyFocus && typeof remoteData.dailyFocus === 'object' && remoteData.dailyFocus.text) {
+                localStorage.setItem(focusKey, JSON.stringify(remoteData.dailyFocus));
+            } else if ('dailyFocus' in remoteData) {
+                localStorage.removeItem(focusKey);
+            }
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new Event('glasstab_focus_changed'));
+            }
+
+            if (typeof remoteData.weatherCity === 'string' && remoteData.weatherCity.trim()) {
+                localStorage.setItem('weather_city', remoteData.weatherCity.trim());
+                if (typeof window !== 'undefined') {
+                    window.dispatchEvent(
+                        new CustomEvent('landing_weather_city_sync', { detail: { city: remoteData.weatherCity.trim() } })
+                    );
+                }
+            }
+
+            if (remoteData.customWidgetStores && typeof remoteData.customWidgetStores === 'object') {
+                for (const [widgetId, storeObj] of Object.entries(remoteData.customWidgetStores)) {
+                    if (storeObj && typeof storeObj === 'object') {
+                        localStorage.setItem(`${WIDGET_STORE_PREFIX}${widgetId}`, JSON.stringify(storeObj));
+                    }
+                }
+            }
+
+            if (remoteData.aiSettings && typeof remoteData.aiSettings === 'object') {
+                saveAiSettings(remoteData.aiSettings);
+            }
+
+            if (Array.isArray(remoteData.aiCustomCharacters)) {
+                localStorage.setItem(CUSTOM_CHARACTERS_STORAGE_KEY, JSON.stringify(remoteData.aiCustomCharacters));
+            }
+        } catch {
+            // ignore
         }
-    } catch {
-        // ignore
-    }
+    });
+
+    await pullAllApiKeysFromCloud(userId);
 
     saveCloudSyncMeta(userId, {
         baseCloudUpdatedAt: remoteTs,
@@ -415,8 +581,10 @@ export const pullFromAccount = async (userId) => {
 };
 
 /**
- * Manual PUSH: Upload complete local state (including layout, wallpaper, uploaded file media if needed,
- * and timestamps) to Firebase so other browsers can pull it when ready.
+ * Manual / Auto PUSH: Upload complete local state (including todos, notes, vault, speed dials, favorites,
+ * layout, wallpaper, uploaded media, performance/accessibility stats, glass theme, clock preferences,
+ * daily focus, custom widgets & stores, weather city, AI settings/characters, and encrypted API keys)
+ * to Firebase so other browsers can pull it. AI Studio chat threads stay local.
  */
 export const pushToAccount = async (userId) => {
     if (!userId || userId === 'local_guest') {
@@ -461,20 +629,38 @@ export const pushToAccount = async (userId) => {
 
     const now = new Date().toISOString();
     const localUpdatedAt = localData.updatedAt || now;
+    const customWidgets = Array.isArray(localData.customWidgets) ? localData.customWidgets : [];
 
-    const fullSnapshot = {
+    const fullSnapshot = sanitizeForFirestore({
         ...DEFAULT_GUEST_DATA,
         ...localData,
+        todos: Array.isArray(localData.todos) ? localData.todos : [],
+        notes: Array.isArray(localData.notes) ? localData.notes : [],
+        vaultNotes: Array.isArray(localData.vaultNotes) ? localData.vaultNotes : [],
+        customWidgets,
+        customWidgetStores: readCustomWidgetStores(customWidgets),
         wallpaper: wallpaperUrl,
         wallpaperId,
         wallpaperType,
         wallpaperMediaId,
+        wallpaperMode: getWallpaperMode(),
         widgetLayout: currentLayout,
+        widgetDragEnabled: readWidgetDragEnabled(),
+        features: getStoredFeatures(),
+        glassTheme: getGlassTheme(userId),
+        clockPreferences: getClockPreferences(),
+        dailyFocus: readDailyFocus(userId) ?? localData.dailyFocus ?? null,
+        weatherCity: (() => {
+            try { return localStorage.getItem('weather_city') || null; } catch { return null; }
+        })(),
+        aiSettings: getAiSettings(),
+        aiCustomCharacters: getCustomCharacters(),
         updatedAt: localUpdatedAt,
         syncedAt: now,
-    };
+    });
 
     await setDoc(getUserDoc(userId), fullSnapshot);
+    await pushAllApiKeysToCloud(userId);
 
     cacheUserData(userId, fullSnapshot);
     saveCloudSyncMeta(userId, {

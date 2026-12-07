@@ -52,6 +52,7 @@ import {
   saveProviderApiKey,
 } from '../services/aiChatService';
 import { getGeminiApiKey, saveGeminiApiKey, maskApiKey, subscribeToCloudGeminiKey } from '../services/aiWidgetService';
+import { saveAndSyncAllAiKeys, saveLocalVoiceApiKey } from '../services/secureKeyService';
 import { useAuth } from '../context/AuthContext';
 import { signInWithGoogle } from '../services/authService';
 import { startGeminiLive, LIVE_MODEL } from '../services/geminiLive';
@@ -310,11 +311,25 @@ function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
         setHasKey(Boolean(k?.trim()));
       }
     };
+    const onProviderKeyChanged = () => {
+      const k = getProviderApiKey(provider);
+      setApiKeyInput(k);
+      setHasKey(Boolean(k?.trim()));
+    };
+    const onForceSync = () => {
+      setAiSettings(getAiSettings());
+      setCharacters(getAllCharacters());
+      onProviderKeyChanged();
+    };
     window.addEventListener('landing_gemini_key_changed', onKeyChanged);
+    window.addEventListener('landing_ai_provider_key_changed', onProviderKeyChanged);
+    window.addEventListener('landing_force_account_sync', onForceSync);
 
     return () => {
       unsubKey();
       window.removeEventListener('landing_gemini_key_changed', onKeyChanged);
+      window.removeEventListener('landing_ai_provider_key_changed', onProviderKeyChanged);
+      window.removeEventListener('landing_force_account_sync', onForceSync);
     };
   }, [effectiveUid, provider]);
 
@@ -471,9 +486,14 @@ function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
   const handleSaveApiKey = async (e) => {
     e.preventDefault();
     if (provider === 'gemini') await saveGeminiApiKey(apiKeyInput.trim(), effectiveUid);
-    else saveProviderApiKey(provider, apiKeyInput.trim());
+    else {
+      saveProviderApiKey(provider, apiKeyInput.trim());
+      if (effectiveUid && effectiveUid !== 'local_guest') {
+        await saveAndSyncAllAiKeys(effectiveUid).catch(() => {});
+      }
+    }
     setHasKey(Boolean(apiKeyInput.trim()));
-    setApiKeyNotice(provider === 'gemini' ? 'Gemini key saved and cloud synced.' : 'API key saved in this browser.');
+    setApiKeyNotice(effectiveUid !== 'local_guest' ? `${providerInfo.label} key encrypted & cloud synced.` : 'API key saved in this browser.');
     setTimeout(() => {
       setShowApiKeyModal(false);
       setApiKeyNotice('');
@@ -482,7 +502,12 @@ function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
 
   const handleRemoveApiKey = async () => {
     if (provider === 'gemini') await saveGeminiApiKey('', effectiveUid);
-    else saveProviderApiKey(provider, '');
+    else {
+      saveProviderApiKey(provider, '');
+      if (effectiveUid && effectiveUid !== 'local_guest') {
+        await saveAndSyncAllAiKeys(effectiveUid).catch(() => {});
+      }
+    }
     setApiKeyInput('');
     setHasKey(false);
     setApiKeyNotice('API Key removed.');
@@ -779,7 +804,7 @@ function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
             <div className="flex items-center justify-between p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-300">
               <span className="flex items-center gap-1.5 font-medium">
                 <ShieldCheck size={14} className="text-emerald-400" />
-                {provider === 'gemini' ? 'Gemini Cloud Synced' : `${providerInfo.label} Key Active`}
+                {effectiveUid !== 'local_guest' ? `${providerInfo.label} Cloud Synced` : `${providerInfo.label} Key Active`}
               </span>
               <button
                 onClick={() => setShowApiKeyModal(true)}
@@ -1107,7 +1132,10 @@ function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
           <form className="w-full max-w-sm space-y-4 rounded-2xl bg-slate-900 p-5 text-white" onSubmit={event => {
             event.preventDefault();
             if (!voiceKeyInput.trim()) return;
-            localStorage.setItem(voiceKeyStorage, voiceKeyInput.trim());
+            saveLocalVoiceApiKey(voiceKeyInput.trim());
+            if (effectiveUid && effectiveUid !== 'local_guest') {
+              saveAndSyncAllAiKeys(effectiveUid).catch(() => {});
+            }
             stopVoiceConversation();
             setVoiceKeyInput('');
             setShowVoiceKey(false);
@@ -1116,9 +1144,13 @@ function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
               <input autoComplete="off" type="password" value={voiceKeyInput} onChange={event => setVoiceKeyInput(event.target.value)}
                 placeholder="Paste a new key" className="mt-2 w-full rounded-lg bg-black/40 p-2" />
             </label>
-            <p className="text-sm text-slate-300">A voice key stays in this browser and uses its own project quota. Without one, calls use your saved Gemini chat key or signed-in GlassTab access.</p>
+            <p className="text-sm text-slate-300">A voice key is encrypted and synced with your account when signed in, and uses its own project quota. Without one, calls use your saved Gemini chat key or signed-in GlassTab access.</p>
             {localStorage.getItem(voiceKeyStorage) && <button type="button" className="text-sm text-rose-300" onClick={() => {
-              localStorage.removeItem(voiceKeyStorage); stopVoiceConversation(); setVoiceKeyInput(''); setShowVoiceKey(false);
+              saveLocalVoiceApiKey('');
+              if (effectiveUid && effectiveUid !== 'local_guest') {
+                saveAndSyncAllAiKeys(effectiveUid).catch(() => {});
+              }
+              stopVoiceConversation(); setVoiceKeyInput(''); setShowVoiceKey(false);
             }}>Remove saved voice key</button>}
             <div className="flex justify-end gap-4">
               <button type="button" onClick={() => setShowVoiceKey(false)}>Cancel</button>
@@ -1258,7 +1290,7 @@ function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5">
                     <ShieldCheck size={14} className="text-emerald-400" />
-                    {provider === 'gemini' ? 'Encrypted & Cloud Synced' : 'Stored in this browser'}
+                    {effectiveUid !== 'local_guest' ? 'Encrypted & Cloud Synced' : 'Stored in this browser'}
                   </span>
                   <button
                     type="button"

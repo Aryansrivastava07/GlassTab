@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import OceanWallpaper from './OceanWallpaper';
 import localWallpaper from '../assets/wallpaper-default.webp';
+import { notifyLocalSettingChanged } from '../utils/syncDirty';
 
 const key = 'glasstab_daily_wallpaper';
 const modes = { personal: 'My wallpaper', photo: 'Daily photo', motion: 'Daily motion' };
@@ -18,15 +19,22 @@ function subscribe(update) {
   window.addEventListener(key, update);
   return () => { window.removeEventListener('storage', update); window.removeEventListener(key, update); };
 }
-export function setWallpaperMode(mode) {
-  localStorage.setItem(key, mode);
-  window.dispatchEvent(new Event(key));
-}
-export function useWallpaperMode() {
-  return useSyncExternalStore(subscribe, () => {
+export function getWallpaperMode() {
+  try {
     const mode = localStorage.getItem(key);
     return Object.hasOwn(modes, mode) ? mode : 'personal';
-  });
+  } catch {
+    return 'personal';
+  }
+}
+export function setWallpaperMode(mode) {
+  if (!Object.hasOwn(modes, mode)) return;
+  localStorage.setItem(key, mode);
+  window.dispatchEvent(new Event(key));
+  notifyLocalSettingChanged('wallpaperMode');
+}
+export function useWallpaperMode() {
+  return useSyncExternalStore(subscribe, getWallpaperMode);
 }
 export function WallpaperChoices() {
   const mode = useWallpaperMode();

@@ -66,6 +66,36 @@ export const saveCloudinaryConfig = (cloudName, uploadPreset) => {
   return cfg;
 };
 
+export const detectMimeFromMagicBytes = async (file) => {
+  if (!file || typeof file.slice !== 'function') return '';
+  try {
+    const buf = await file.slice(0, 16).arrayBuffer();
+    const b = new Uint8Array(buf);
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+    if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+    if (b.length >= 4 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return 'image/gif';
+    if (b.length >= 2 && b[0] === 0x42 && b[1] === 0x4d) return 'image/bmp';
+    if (
+      b.length >= 12 &&
+      b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+      b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50
+    ) return 'image/webp';
+    if (b.length >= 8 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) return 'video/mp4';
+    if (b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'video/webm';
+  } catch {
+    // ignore
+  }
+  return '';
+};
+
+export const normalizeMediaFile = async (file) => {
+  if (!file) return file;
+  if (file.type?.startsWith('image/') || file.type?.startsWith('video/')) return file;
+  const detected = await detectMimeFromMagicBytes(file);
+  if (!detected) return file;
+  return new File([file], file.name || 'desktop-wallpaper', { type: detected });
+};
+
 export const detectMediaType = (fileOrUrl, mimeHint = '') => {
   if (mimeHint?.startsWith('video/')) return 'video';
   if (typeof fileOrUrl === 'string') {
@@ -269,13 +299,14 @@ const uploadToCloudinary = async (file, config, folderPath = '') => {
  */
 export const saveMediaLocalFirst = async ({
   uid,
-  file,
+  file: rawFile,
   scope = 'vault', // 'wallpaper' | 'vault'
   mediaId = `${Date.now()}`,
   maxBytes = MAX_VAULT_MEDIA_BYTES,
 }) => {
-  if (!file) throw new Error('No file selected');
+  if (!rawFile) throw new Error('No file selected');
 
+  const file = await normalizeMediaFile(rawFile);
   const isVideo = file.type?.startsWith('video/');
   const isImage = file.type?.startsWith('image/');
   if (!isVideo && !isImage) {

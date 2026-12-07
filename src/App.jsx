@@ -29,7 +29,9 @@ import {
   applyAccessibilityCss,
   toggleStandbyMode,
 } from "./utils/featureToggleService";
-import { subscribeToUserData, updateUserData } from "./services/databaseService";
+import { subscribeToUserData, updateUserData, touchLocalUserData, SYNC_STATUS_EVENT } from "./services/databaseService";
+import { getAutoSyncConfig, AUTO_SYNC_OPTIONS, AUTO_SYNC_EVENT, runAutoSyncCycle, isAutoSyncRunningFor } from "./services/autoSyncService";
+import { notifyLocalSettingChanged } from "./utils/syncDirty";
 import { getCachedUserData } from "./utils/cacheService";
 import { applyCssVariables, getGlassTheme } from "./utils/glassThemeService";
 import "./App.css";
@@ -160,6 +162,9 @@ function AppContent() {
       if (Array.isArray(userData.customWidgets)) {
         setCustomWidgets(userData.customWidgets);
       }
+      if (isExplicitPull && typeof userData.widgetDragEnabled === "boolean") {
+        setIsDragEnabled(userData.widgetDragEnabled);
+      }
     };
 
     const unsubscribe = subscribeToUserData(effectiveUid, (userData) => {
@@ -215,9 +220,104 @@ function AppContent() {
       } catch (e) {
         console.error(e);
       }
+      notifyLocalSettingChanged("widgetDrag");
       return next;
     });
   }, []);
+
+  // Stamp updatedAt whenever standalone settings/keys/widget state change
+  useEffect(() => {
+    const handleSettingChanged = () => {
+      touchLocalUserData(effectiveUid);
+    };
+    window.addEventListener("glasstab_local_setting_changed", handleSettingChanged);
+    return () => window.removeEventListener("glasstab_local_setting_changed", handleSettingChanged);
+  }, [effectiveUid]);
+
+  // Background Auto-Sync scheduler (when signed in and Auto Sync is enabled)
+  const [autoSyncConfig, setAutoSyncConfig] = useState(() => getAutoSyncConfig(effectiveUid));
+  useEffect(() => {
+    setAutoSyncConfig(getAutoSyncConfig(effectiveUid));
+    const handleConfigChange = (e) => {
+      if (!e.detail?.userId || e.detail.userId === effectiveUid) {
+        setAutoSyncConfig(getAutoSyncConfig(effectiveUid));
+      }
+    };
+    window.addEventListener(AUTO_SYNC_EVENT, handleConfigChange);
+    return () => window.removeEventListener(AUTO_SYNC_EVENT, handleConfigChange);
+  }, [effectiveUid]);
+
+  useEffect(() => {
+    if (isGuest || !currentUser?.uid || !autoSyncConfig.enabled) return;
+    const uid = currentUser.uid;
+    const option = AUTO_SYNC_OPTIONS[autoSyncConfig.stepIndex] || AUTO_SYNC_OPTIONS[0];
+    let debounceTimer = null;
+    let intervalId = null;
+
+    if (option.minutes === 0) {
+      // Auto mode: sync on startup/enable, debounce ~3s after local edits, and periodic safety check
+      runAutoSyncCycle(uid);
+
+      const scheduleDebouncedSync = () => {
+        if (isAutoSyncRunningFor(uid)) return;
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          runAutoSyncCycle(uid);
+        }, 3000);
+      };
+
+      const onStatusEvent = (e) => {
+        if (e.detail?.userId === uid && !e.detail?.meta) {
+          scheduleDebouncedSync();
+        }
+      };
+      const onVisibilityOrOnline = () => {
+        if (document.visibilityState === "visible" && navigator.onLine !== false) {
+          runAutoSyncCycle(uid);
+        }
+      };
+
+      window.addEventListener(SYNC_STATUS_EVENT, onStatusEvent);
+      document.addEventListener("visibilitychange", onVisibilityOrOnline);
+      window.addEventListener("online", onVisibilityOrOnline);
+      intervalId = setInterval(() => runAutoSyncCycle(uid), 5 * 60 * 1000);
+
+      return () => {
+        clearTimeout(debounceTimer);
+        clearInterval(intervalId);
+        window.removeEventListener(SYNC_STATUS_EVENT, onStatusEvent);
+        document.removeEventListener("visibilitychange", onVisibilityOrOnline);
+        window.removeEventListener("online", onVisibilityOrOnline);
+      };
+    }
+
+    const intervalMs = option.minutes * 60 * 1000;
+    const lastAt = getAutoSyncConfig(uid).lastAutoSyncAt || 0;
+    if (!lastAt || Date.now() - lastAt >= intervalMs) {
+      runAutoSyncCycle(uid);
+    }
+
+    intervalId = setInterval(() => {
+      runAutoSyncCycle(uid);
+    }, intervalMs);
+
+    const onVisibilityOrOnline = () => {
+      if (document.visibilityState !== "visible" || navigator.onLine === false) return;
+      const latest = getAutoSyncConfig(uid);
+      if (!latest.lastAutoSyncAt || Date.now() - latest.lastAutoSyncAt >= intervalMs) {
+        runAutoSyncCycle(uid);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityOrOnline);
+    window.addEventListener("online", onVisibilityOrOnline);
+
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibilityOrOnline);
+      window.removeEventListener("online", onVisibilityOrOnline);
+    };
+  }, [isGuest, currentUser?.uid, autoSyncConfig.enabled, autoSyncConfig.stepIndex]);
 
   const handleResetLayout = useCallback(async () => {
     const freshDefaults = await resetStoredLayout(effectiveUid, isGuest);

@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { MapPin, Edit2, Check, X, RefreshCw } from "lucide-react";
+import { useAuth } from "../context/AuthContext";
+import { notifyLocalSettingChanged } from "../utils/syncDirty";
 import {
   getGlassTheme,
   getGlassStyleForPart,
@@ -23,6 +25,8 @@ const readCachedWeather = () => {
 };
 
 const WeatherWidget = () => {
+  const { currentUser } = useAuth();
+  const effectiveUid = currentUser?.uid || "local_guest";
   const initialCache = readCachedWeather();
   const [weather, setWeather] = useState(() => initialCache?.data || null);
   const [location, setLocation] = useState(
@@ -31,7 +35,11 @@ const WeatherWidget = () => {
   const [isEditing, setIsEditing] = useState(false);
   const [inputVal, setInputVal] = useState("");
   const [loading, setLoading] = useState(false);
-  const [glassTheme, setGlassTheme] = useState(() => getGlassTheme());
+  const [glassTheme, setGlassTheme] = useState(() => getGlassTheme(effectiveUid));
+
+  useEffect(() => {
+    setGlassTheme(getGlassTheme(effectiveUid));
+  }, [effectiveUid]);
 
   useEffect(() => {
     const handleUpdate = (e) => {
@@ -123,11 +131,26 @@ const WeatherWidget = () => {
   const handleLocationSubmit = (e) => {
     e.preventDefault();
     if (inputVal.trim()) {
+      localStorage.setItem("weather_city", inputVal.trim());
+      notifyLocalSettingChanged("weatherCity");
       fetchWeatherByQuery(inputVal.trim(), false);
       setIsEditing(false);
       setInputVal("");
     }
   };
+
+  useEffect(() => {
+    const handleCitySync = (e) => {
+      const nextCity = e.detail?.city || localStorage.getItem("weather_city");
+      if (nextCity) {
+        setLocation(nextCity);
+        fetchWeatherByQuery(nextCity, true);
+      }
+    };
+    window.addEventListener("landing_weather_city_sync", handleCitySync);
+    return () => window.removeEventListener("landing_weather_city_sync", handleCitySync);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <div

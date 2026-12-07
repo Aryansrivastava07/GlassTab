@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { notifyLocalSettingChanged } from './syncDirty';
 
 const key = 'glasstab_clock_v1';
 export const faces = { classic: 'Classic glass', station: 'Railway', roman: 'Roman', digital: 'Digital' };
@@ -35,8 +36,25 @@ function subscribe(update) {
   };
 }
 
+export function getClockPreferences() {
+  return read();
+}
 export function useClockPreferences() { return useSyncExternalStore(subscribe, read); }
 export function setClockPreference(name, value) {
   localStorage.setItem(key, JSON.stringify({ ...read(), [name]: value }));
+  window.dispatchEvent(new Event(key));
+  notifyLocalSettingChanged('clock');
+}
+export function saveAllClockPreferences(prefs) {
+  if (!prefs || typeof prefs !== 'object') return;
+  const sanitized = {
+    face: Object.hasOwn(faces, prefs.face) ? prefs.face : defaults.face,
+    zone: validZone(prefs.zone),
+    comparison: validZone(prefs.comparison),
+    seconds: prefs.seconds !== false,
+    date: prefs.date === true,
+    hour24: prefs.hour24 === true,
+  };
+  localStorage.setItem(key, JSON.stringify(sanitized));
   window.dispatchEvent(new Event(key));
 }

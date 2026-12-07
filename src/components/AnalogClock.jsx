@@ -23,9 +23,13 @@ const AnalogClock = () => {
   }, [options.zone, options.face, options.comparison, options.hour24]);
 
   useEffect(() => {
-    const update = (event) => { if (event.detail) setGlassTheme(event.detail); };
+    const update = (event) => { setGlassTheme(event.detail || getGlassTheme()); };
     window.addEventListener('glassThemeUpdate', update);
-    return () => window.removeEventListener('glassThemeUpdate', update);
+    window.addEventListener('landing_force_account_sync', update);
+    return () => {
+      window.removeEventListener('glassThemeUpdate', update);
+      window.removeEventListener('landing_force_account_sync', update);
+    };
   }, []);
 
   useEffect(() => {

@@ -27,6 +27,9 @@ export const getAiSettings = () => {
 export const saveAiSettings = (settings) => {
   const next = { ...getAiSettings(), ...settings };
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+  if (typeof window !== 'undefined' && !globalThis.__glasstabSuppressDirty) {
+    window.dispatchEvent(new CustomEvent('glasstab_local_setting_changed', { detail: { scope: 'aiSettings' } }));
+  }
   return next;
 };
 
@@ -41,7 +44,12 @@ export const saveProviderApiKey = (provider, key) => {
   const clean = (key || '').trim();
   if (clean) localStorage.setItem(providerKeyName(provider), clean);
   else localStorage.removeItem(providerKeyName(provider));
-  window.dispatchEvent(new CustomEvent('landing_ai_provider_key_changed', { detail: { provider } }));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('landing_ai_provider_key_changed', { detail: { provider } }));
+    if (!globalThis.__glasstabSuppressDirty) {
+      window.dispatchEvent(new CustomEvent('glasstab_local_setting_changed', { detail: { scope: 'apiKey' } }));
+    }
+  }
 };
 
 // The full thread stays local. Only recent text is sent to the model.

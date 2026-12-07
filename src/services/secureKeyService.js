@@ -1,8 +1,12 @@
-import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, setDoc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
+import { notifyLocalSettingChanged } from '../utils/syncDirty';
 
 // Storage keys
 export const GEMINI_API_KEY_STORAGE = 'landing_gemini_api_key';
+export const VOICE_API_KEY_STORAGE = 'glasstab_gemini_live_key';
+export const AI_PROVIDER_KEY_IDS = ['openai', 'grok', 'claude', 'openrouter', 'groqcloud'];
+const providerKeyName = (provider) => `landing_ai_api_key_${provider}`;
 const APP_PEPPER = 'GlassTab_v2_SecureKey_Pepper_2026';
 
 // Helper encoders
@@ -165,6 +169,7 @@ export async function saveAndSyncGeminiKey(plainKey, userId) {
       })
     );
   }
+  notifyLocalSettingChanged('apiKey');
 
   // 3. Encrypt and sync to Cloud Firestore if signed in
   if (userId && userId !== 'local_guest') {
@@ -283,5 +288,160 @@ export function subscribeToCloudGeminiKey(userId, callback) {
   } catch (err) {
     console.warn('Could not establish cloud key subscription:', err);
     return () => {};
+  }
+}
+
+export function getLocalVoiceApiKey() {
+  try {
+    return localStorage.getItem(VOICE_API_KEY_STORAGE) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveLocalVoiceApiKey(plainKey) {
+  const clean = (plainKey || '').trim();
+  try {
+    if (clean) localStorage.setItem(VOICE_API_KEY_STORAGE, clean);
+    else localStorage.removeItem(VOICE_API_KEY_STORAGE);
+  } catch {
+    // ignore
+  }
+  notifyLocalSettingChanged('voiceKey');
+  return clean;
+}
+
+export function getAllLocalAiKeys() {
+  const providers = {};
+  for (const id of AI_PROVIDER_KEY_IDS) {
+    try {
+      providers[id] = (localStorage.getItem(providerKeyName(id)) || '').trim();
+    } catch {
+      providers[id] = '';
+    }
+  }
+  return {
+    gemini: getLocalGeminiApiKey().trim(),
+    voiceKey: getLocalVoiceApiKey().trim(),
+    providers,
+  };
+}
+
+export async function saveAndSyncAllAiKeys(userId) {
+  if (!userId || userId === 'local_guest') return;
+  const { voiceKey, providers } = getAllLocalAiKeys();
+  const payload = JSON.stringify({ voiceKey, providers });
+  const keyDocRef = doc(db, 'users', userId, 'private', 'aiKeys');
+  const hasAny = Boolean(voiceKey || Object.values(providers).some(Boolean));
+
+  if (!hasAny) {
+    await setDoc(keyDocRef, { encrypted: null, updatedAt: new Date().toISOString(), version: '2.0.2' });
+    return;
+  }
+
+  const encrypted = await encryptApiKey(payload, userId);
+  if (encrypted) {
+    await setDoc(
+      keyDocRef,
+      { encrypted, updatedAt: new Date().toISOString(), version: '2.0.2' },
+      { merge: true }
+    );
+  }
+}
+
+export async function pushAllApiKeysToCloud(userId) {
+  if (!userId || userId === 'local_guest') return;
+  const { gemini } = getAllLocalAiKeys();
+  const geminiDocRef = doc(db, 'users', userId, 'private', 'geminiKey');
+  if (!gemini) {
+    await setDoc(geminiDocRef, { encrypted: null, updatedAt: new Date().toISOString(), version: '2.0.2' });
+  } else {
+    const encrypted = await encryptApiKey(gemini, userId);
+    if (encrypted) {
+      await setDoc(
+        geminiDocRef,
+        { encrypted, updatedAt: new Date().toISOString(), version: '2.0.2' },
+        { merge: true }
+      );
+    }
+  }
+  await saveAndSyncAllAiKeys(userId);
+}
+
+export async function pullAllApiKeysFromCloud(userId) {
+  if (!userId || userId === 'local_guest') return;
+
+  const readServerOrCache = async (ref) => {
+    try {
+      return await getDocFromServer(ref);
+    } catch {
+      return await getDoc(ref);
+    }
+  };
+
+  // 1. Gemini chat/widget key
+  try {
+    const geminiSnap = await readServerOrCache(doc(db, 'users', userId, 'private', 'geminiKey'));
+    if (geminiSnap.exists()) {
+      const data = geminiSnap.data();
+      if (data?.encrypted) {
+        const decrypted = (await decryptApiKey(data.encrypted, userId)).trim();
+        if (decrypted.length > 10) {
+          localStorage.setItem(GEMINI_API_KEY_STORAGE, decrypted);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('landing_gemini_key_changed', {
+                detail: { key: decrypted, masked: maskApiKey(decrypted) },
+              })
+            );
+          }
+        }
+      } else if (data?.encrypted === null) {
+        localStorage.removeItem(GEMINI_API_KEY_STORAGE);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('landing_gemini_key_changed', { detail: { key: '', masked: '' } })
+          );
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Could not pull Gemini key from cloud:', err);
+  }
+
+  // 2. Voice key & other AI provider keys
+  try {
+    const aiKeysSnap = await readServerOrCache(doc(db, 'users', userId, 'private', 'aiKeys'));
+    if (aiKeysSnap.exists()) {
+      const data = aiKeysSnap.data();
+      if (data?.encrypted) {
+        const decryptedJson = await decryptApiKey(data.encrypted, userId);
+        if (decryptedJson) {
+          const parsed = JSON.parse(decryptedJson);
+          if (parsed && typeof parsed === 'object') {
+            const voiceKey = typeof parsed.voiceKey === 'string' ? parsed.voiceKey.trim() : '';
+            if (voiceKey) localStorage.setItem(VOICE_API_KEY_STORAGE, voiceKey);
+            else localStorage.removeItem(VOICE_API_KEY_STORAGE);
+
+            const providers = parsed.providers && typeof parsed.providers === 'object' ? parsed.providers : {};
+            for (const id of AI_PROVIDER_KEY_IDS) {
+              const val = typeof providers[id] === 'string' ? providers[id].trim() : '';
+              if (val) localStorage.setItem(providerKeyName(id), val);
+              else localStorage.removeItem(providerKeyName(id));
+            }
+          }
+        }
+      } else if (data?.encrypted === null) {
+        localStorage.removeItem(VOICE_API_KEY_STORAGE);
+        for (const id of AI_PROVIDER_KEY_IDS) {
+          localStorage.removeItem(providerKeyName(id));
+        }
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('landing_ai_provider_key_changed', { detail: { provider: 'all' } }));
+      }
+    }
+  } catch (err) {
+    console.warn('Could not pull provider API keys from cloud:', err);
   }
 }

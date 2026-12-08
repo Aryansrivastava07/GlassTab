@@ -1,6 +1,6 @@
 import { tryMode } from '../services/guestStudio';
 import { WallpaperChoices, setWallpaperMode } from './DailyWallpaper';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { X, Plus, Heart, Trash2, RotateCcw, Check, User, ShieldCheck, Move, Copy, ExternalLink, Cloud, Film, Layers, KeyRound, Pencil, RefreshCw, CloudDownload, CloudUpload, Sliders, Grid, Zap, BookOpen, Search, Clock, Sparkles, Loader2, AlertCircle, Focus, Monitor, Clipboard } from 'lucide-react';
 import { SiteThumbnail } from '../utils/thumbnailHelper';
 import { useAuth } from '../context/AuthContext';
@@ -19,6 +19,8 @@ import {
   updateWallpaper,
   pullFromAccount,
   pushToAccount,
+  inspectPushConflicts,
+  resolveAndSyncPush,
   checkCloudSyncStatus,
   getCloudSyncMeta,
   SYNC_STATUS_EVENT
@@ -48,9 +50,10 @@ import GlassThemeControls from './GlassThemeControls';
 import AccessibilitySettings from './AccessibilitySettings';
 import { UPDATER_URL } from '../hooks/useExtensionUpdate';
 import ClockSettings from './ClockSettings';
+import SyncConflictModal from './SyncConflictModal';
 
-const formatSyncTimestamp = (iso) => {
-  if (!iso) return 'Never';
+const formatSyncTimestamp = (iso, emptyLabel = 'Never') => {
+  if (!iso) return emptyLabel;
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return 'Unknown';
   return d.toLocaleString(undefined, {
@@ -136,8 +139,7 @@ const Sidebar = ({
   const handleResetFeatures = () => {
     const reset = saveStoredFeatures(DEFAULT_FEATURES);
     setFeatures(reset);
-    setSavedSuccess('Performance settings reset to defaults');
-    setTimeout(() => setSavedSuccess(''), 2500);
+    showNotice('Performance settings reset to defaults');
   };
   const [favorites, setFavorites] = useState([]);
   const [speedDials, setSpeedDials] = useState([]);
@@ -214,19 +216,25 @@ const Sidebar = ({
   const [loginMessage, setLoginMessage] = useState('');
   const [isGoogleLoggingIn, setIsGoogleLoggingIn] = useState(false);
   const [isEmailLoggingIn, setIsEmailLoggingIn] = useState(false);
-  const [savedSuccess, setSavedSuccess] = useState('');
+  const [notice, setNotice] = useState(null); // { text: string, type: 'success' | 'error' | 'info' }
+  const noticeTimerRef = useRef(null);
   const [showEmailAuth, setShowEmailAuth] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
   const [syncBusy, setSyncBusy] = useState(null); // 'pull' | 'push' | 'check' | null
-  const [syncInfo, setSyncInfo] = useState(() => ({
-    status: 'unknown',
-    localUpdatedAt: getCachedUserData(effectiveUid)?.updatedAt || null,
-    remoteUpdatedAt: getCloudSyncMeta(effectiveUid)?.baseCloudUpdatedAt || null,
-    remoteSyncedAt: getCloudSyncMeta(effectiveUid)?.remoteSyncedAt || null,
-  }));
+  const [syncError, setSyncError] = useState(null); // { code, message } | null
+  const [conflictModalData, setConflictModalData] = useState(null);
+  const [syncInfo, setSyncInfo] = useState(() => {
+    const cached = getCachedUserData(effectiveUid);
+    return {
+      status: 'unknown',
+      localUpdatedAt: cached?._isDefaultSeed ? null : (cached?.updatedAt || null),
+      remoteUpdatedAt: getCloudSyncMeta(effectiveUid)?.baseCloudUpdatedAt || null,
+      remoteSyncedAt: getCloudSyncMeta(effectiveUid)?.remoteSyncedAt || null,
+    };
+  });
   const [cloudinaryCfg, setCloudinaryCfg] = useState(() => getUserOnlyCloudinaryConfig() || { cloudName: '', uploadPreset: '' });
   const [geminiApiKey, setGeminiApiKey] = useState(() => tryMode ? '' : getGeminiApiKey());
   const [autoSync, setAutoSync] = useState(() => getAutoSyncConfig(effectiveUid));
@@ -251,9 +259,11 @@ const Sidebar = ({
   }, [effectiveUid]);
 
   const refreshSyncTimestamps = useCallback(async (withSpinner = false) => {
-    const localUpdatedAt = getCachedUserData(effectiveUid)?.updatedAt || null;
+    const cached = getCachedUserData(effectiveUid);
+    const localUpdatedAt = cached?._isDefaultSeed ? null : (cached?.updatedAt || null);
     const localMeta = getCloudSyncMeta(effectiveUid);
     if (isGuest || !currentUser?.uid) {
+      setSyncError(null);
       setSyncInfo({
         status: 'unknown',
         localUpdatedAt,
@@ -267,12 +277,17 @@ const Sidebar = ({
     try {
       const res = await checkCloudSyncStatus(currentUser.uid);
       setSyncInfo(res);
-    } catch {
+      setSyncError(null);
+    } catch (err) {
       setSyncInfo((prev) => ({
         ...prev,
         localUpdatedAt,
         remoteUpdatedAt: localMeta?.baseCloudUpdatedAt || prev.remoteUpdatedAt,
       }));
+      setSyncError({
+        code: err?.code || 'sync-check-error',
+        message: err?.message || 'Unable to check Firebase sync status.',
+      });
     } finally {
       if (withSpinner) setSyncBusy(null);
     }
@@ -284,8 +299,10 @@ const Sidebar = ({
     }
     const handleSyncMetaChanged = (e) => {
       if (e.detail?.userId === effectiveUid) {
-        const localUpdatedAt = getCachedUserData(effectiveUid)?.updatedAt || null;
+        const cached = getCachedUserData(effectiveUid);
+        const localUpdatedAt = cached?._isDefaultSeed ? null : (cached?.updatedAt || null);
         if (e.detail?.meta) {
+          setSyncError(null);
           setSyncInfo((prev) => ({
             ...prev,
             hasRemote: true,
@@ -325,10 +342,20 @@ const Sidebar = ({
     return () => unsubscribe();
   }, [effectiveUid]);
 
-  const showNotice = (msg) => {
-    setSavedSuccess(msg);
-    setTimeout(() => setSavedSuccess(''), 2500);
-  };
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
+
+  const showNotice = useCallback((msg, type = 'success') => {
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    setNotice({ text: msg, type });
+    const duration = type === 'error' ? 7500 : 3000;
+    noticeTimerRef.current = setTimeout(() => {
+      setNotice(null);
+    }, duration);
+  }, []);
 
   // --- Speed Dials Management ---
   const handleAddSpeedDial = async (e) => {
@@ -489,7 +516,7 @@ const Sidebar = ({
             : `${localRes.mediaType === 'video' ? 'Video' : 'Image'} saved to local DB!`)
       );
     } catch (err) {
-      showNotice(err.message || 'Failed to apply wallpaper');
+      showNotice(err.message || 'Failed to apply wallpaper', 'error');
     } finally {
       setUploadingWallpaper(false);
     }
@@ -504,7 +531,7 @@ const Sidebar = ({
 
   const handlePasteDesktopWallpaper = async () => {
     if (!navigator.clipboard?.read) {
-      showNotice('Clipboard image read unavailable here — copy an image or choose a file instead');
+      showNotice('Clipboard image read unavailable here — copy an image or choose a file instead', 'info');
       return;
     }
     try {
@@ -519,15 +546,18 @@ const Sidebar = ({
           return;
         }
       }
-      showNotice('No image found in clipboard. Copy an image first.');
+      showNotice('No image found in clipboard. Copy an image first.', 'info');
     } catch (err) {
-      showNotice(err?.name === 'NotAllowedError' ? 'Clipboard permission denied' : 'Could not read image from clipboard');
+      showNotice(
+        err?.name === 'NotAllowedError' ? 'Clipboard permission denied' : 'Could not read image from clipboard',
+        'error'
+      );
     }
   };
 
   const handleCaptureDesktopWallpaper = async () => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      showNotice('Screen capture is not supported in this browser');
+      showNotice('Screen capture is not supported in this browser', 'error');
       return;
     }
     let stream = null;
@@ -565,7 +595,7 @@ const Sidebar = ({
       await applyWallpaperFile(file, 'Desktop screen frame captured as wallpaper!');
     } catch (err) {
       if (err?.name !== 'AbortError' && err?.name !== 'NotAllowedError') {
-        showNotice(err?.message || 'Screen capture failed');
+        showNotice(err?.message || 'Screen capture failed', 'error');
       }
     } finally {
       if (stream) {
@@ -617,9 +647,10 @@ const Sidebar = ({
 
   const handlePullFromCloud = async () => {
     if (isGuest || !currentUser?.uid) {
-      showNotice('Sign in first to pull from cloud');
+      showNotice('Sign in first to pull from cloud', 'info');
       return;
     }
+    setSyncError(null);
     setSyncBusy('pull');
     try {
       const res = await pullFromAccount(currentUser.uid);
@@ -637,7 +668,9 @@ const Sidebar = ({
           : `Pulled cloud snapshot (${formatSyncTimestamp(res.remoteUpdatedAt)})!`
       );
     } catch (err) {
-      showNotice(err.message || 'Pull failed — check internet connection');
+      const msg = err?.message || 'Pull failed — check internet connection';
+      setSyncError({ code: err?.code || 'pull-error', message: msg });
+      showNotice(msg, 'error');
     } finally {
       setSyncBusy(null);
     }
@@ -645,11 +678,36 @@ const Sidebar = ({
 
   const handlePushToCloud = async () => {
     if (isGuest || !currentUser?.uid) {
-      showNotice('Sign in first to push to cloud');
+      showNotice('Sign in first to push to cloud', 'info');
       return;
     }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const msg = 'You are offline. Connect to the internet to push to cloud.';
+      setSyncError({ code: 'offline', message: msg });
+      showNotice(msg, 'error');
+      return;
+    }
+    setSyncError(null);
     setSyncBusy('push');
     try {
+      const inspection = await inspectPushConflicts(currentUser.uid);
+      if (inspection.needsResolution) {
+        setConflictModalData(inspection);
+        return;
+      }
+
+      if (inspection.alreadyInSync) {
+        setSyncInfo({
+          hasRemote: true,
+          localUpdatedAt: inspection.remoteUpdatedAt,
+          remoteUpdatedAt: inspection.remoteUpdatedAt,
+          remoteSyncedAt: inspection.remoteSyncedAt,
+          status: 'in_sync',
+        });
+        showNotice('Already in sync with Firebase Cloud!');
+        return;
+      }
+
       const res = await pushToAccount(currentUser.uid);
       setSyncInfo({
         hasRemote: true,
@@ -664,9 +722,34 @@ const Sidebar = ({
           : `Pushed local snapshot to Firebase (${formatSyncTimestamp(res.syncedAt)})!`
       );
     } catch (err) {
-      showNotice(err.message || 'Push failed — check internet connection');
+      const msg = err?.message || 'Push failed — check internet connection';
+      setSyncError({ code: err?.code || 'push-error', message: msg });
+      showNotice(msg, 'error');
     } finally {
       setSyncBusy(null);
+    }
+  };
+
+  const handleResolveSyncConflicts = async (choices) => {
+    if (!currentUser?.uid || !conflictModalData) return;
+    const res = await resolveAndSyncPush(currentUser.uid, conflictModalData, choices);
+    setSyncInfo({
+      hasRemote: true,
+      localUpdatedAt: res.updatedAt,
+      remoteUpdatedAt: res.updatedAt,
+      remoteSyncedAt: res.syncedAt,
+      status: 'in_sync',
+    });
+    setSyncError(null);
+    setConflictModalData(null);
+    if (res.action === 'pulled') {
+      showNotice(`Kept cloud snapshot (${formatSyncTimestamp(res.updatedAt)}) & updated this browser!`);
+    } else {
+      showNotice(
+        res.wallpaperUploadNote
+          ? `Merge resolved & synced! (${res.wallpaperUploadNote})`
+          : `Merge conflicts resolved & synced (${formatSyncTimestamp(res.syncedAt)})!`
+      );
     }
   };
 
@@ -773,11 +856,34 @@ const Sidebar = ({
           </button>
         </div>
 
-        {/* Success notification banner */}
-        {savedSuccess && (
-          <div role="status" className="bg-emerald-500/20 border-b border-emerald-500/30 text-emerald-300 text-xs py-2 px-4 flex items-center gap-2">
-            <Check size={14} />
-            <span>{savedSuccess}</span>
+        {/* Status / Error notification banner */}
+        {notice?.text && (
+          <div
+            role={notice.type === 'error' ? 'alert' : 'status'}
+            className={`border-b text-xs py-2.5 px-4 flex items-center justify-between gap-2 ${
+              notice.type === 'error'
+                ? 'bg-rose-500/20 border-rose-500/35 text-rose-200'
+                : notice.type === 'info'
+                ? 'bg-sky-500/20 border-sky-500/35 text-sky-200'
+                : 'bg-emerald-500/20 border-emerald-500/30 text-emerald-300'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {notice.type === 'success' ? (
+                <Check size={14} className="shrink-0" />
+              ) : (
+                <AlertCircle size={14} className={notice.type === 'error' ? 'text-rose-400 shrink-0' : 'text-sky-400 shrink-0'} />
+              )}
+              <span className="leading-snug">{notice.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="p-0.5 rounded hover:bg-white/10 opacity-75 hover:opacity-100 shrink-0 cursor-pointer"
+              aria-label="Dismiss notice"
+            >
+              <X size={13} />
+            </button>
           </div>
         )}
 
@@ -1726,13 +1832,20 @@ const Sidebar = ({
                         <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-black/30 border border-white/10 text-[10px]">
                           <div>
                             <span className="text-gray-400 block">Local modified</span>
-                            <span className="text-gray-200 font-medium">{formatSyncTimestamp(syncInfo.localUpdatedAt)}</span>
+                            <span className="text-gray-200 font-medium">{formatSyncTimestamp(syncInfo.localUpdatedAt, 'No local edits')}</span>
                           </div>
                           <div>
                             <span className="text-gray-400 block">Cloud snapshot</span>
-                            <span className="text-gray-200 font-medium">{formatSyncTimestamp(syncInfo.remoteUpdatedAt)}</span>
+                            <span className="text-gray-200 font-medium">{formatSyncTimestamp(syncInfo.remoteUpdatedAt, 'Never')}</span>
                           </div>
                         </div>
+
+                        {syncError && (
+                          <div role="alert" className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-[11px] flex items-start gap-2">
+                            <AlertCircle size={14} className="text-rose-400 shrink-0 mt-0.5" />
+                            <span className="leading-snug flex-1">{syncError.message}</span>
+                          </div>
+                        )}
                         <div className="flex gap-2">
                           <button
                             type="button"
@@ -1904,6 +2017,13 @@ const Sidebar = ({
           )}
         </div>
       </div>
+
+      <SyncConflictModal
+        isOpen={Boolean(conflictModalData)}
+        conflictData={conflictModalData}
+        onCancel={() => setConflictModalData(null)}
+        onResolve={handleResolveSyncConflicts}
+      />
     </>
   );
 };

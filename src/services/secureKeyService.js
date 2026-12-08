@@ -327,6 +327,58 @@ export function getAllLocalAiKeys() {
   };
 }
 
+export function applyApiKeysLocally({ gemini = '', voiceKey = '', providers = {} } = {}) {
+  const cleanGemini = typeof gemini === 'string' ? gemini.trim() : '';
+  const cleanVoice = typeof voiceKey === 'string' ? voiceKey.trim() : '';
+
+  try {
+    if (cleanGemini) localStorage.setItem(GEMINI_API_KEY_STORAGE, cleanGemini);
+    else localStorage.removeItem(GEMINI_API_KEY_STORAGE);
+
+    if (cleanVoice) localStorage.setItem(VOICE_API_KEY_STORAGE, cleanVoice);
+    else localStorage.removeItem(VOICE_API_KEY_STORAGE);
+
+    const provMap = providers && typeof providers === 'object' ? providers : {};
+    for (const id of AI_PROVIDER_KEY_IDS) {
+      const val = typeof provMap[id] === 'string' ? provMap[id].trim() : '';
+      if (val) localStorage.setItem(providerKeyName(id), val);
+      else localStorage.removeItem(providerKeyName(id));
+    }
+  } catch (err) {
+    console.warn('Could not apply API keys locally:', err);
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('landing_gemini_key_changed', {
+        detail: { key: cleanGemini, masked: maskApiKey(cleanGemini) },
+      })
+    );
+    window.dispatchEvent(
+      new CustomEvent('landing_ai_provider_key_changed', { detail: { provider: 'all' } })
+    );
+  }
+}
+
+export async function buildEncryptedApiKeysBundle(userId) {
+  if (!userId || userId === 'local_guest') return null;
+  const { gemini, voiceKey, providers } = getAllLocalAiKeys();
+  const now = new Date().toISOString();
+
+  const encryptedGemini = gemini ? await encryptApiKey(gemini, userId) : null;
+  const hasOtherKeys = Boolean(voiceKey || Object.values(providers).some(Boolean));
+  const encryptedAiKeys = hasOtherKeys
+    ? await encryptApiKey(JSON.stringify({ voiceKey, providers }), userId)
+    : null;
+
+  return {
+    gemini: encryptedGemini,
+    aiKeys: encryptedAiKeys,
+    updatedAt: now,
+    version: '2.0.2',
+  };
+}
+
 export async function saveAndSyncAllAiKeys(userId) {
   if (!userId || userId === 'local_guest') return;
   const { voiceKey, providers } = getAllLocalAiKeys();
@@ -350,98 +402,153 @@ export async function saveAndSyncAllAiKeys(userId) {
 }
 
 export async function pushAllApiKeysToCloud(userId) {
-  if (!userId || userId === 'local_guest') return;
+  if (!userId || userId === 'local_guest') return { privateSynced: false };
   const { gemini } = getAllLocalAiKeys();
-  const geminiDocRef = doc(db, 'users', userId, 'private', 'geminiKey');
-  if (!gemini) {
-    await setDoc(geminiDocRef, { encrypted: null, updatedAt: new Date().toISOString(), version: '2.0.2' });
-  } else {
-    const encrypted = await encryptApiKey(gemini, userId);
-    if (encrypted) {
-      await setDoc(
-        geminiDocRef,
-        { encrypted, updatedAt: new Date().toISOString(), version: '2.0.2' },
-        { merge: true }
-      );
+  try {
+    const geminiDocRef = doc(db, 'users', userId, 'private', 'geminiKey');
+    if (!gemini) {
+      await setDoc(geminiDocRef, { encrypted: null, updatedAt: new Date().toISOString(), version: '2.0.2' });
+    } else {
+      const encrypted = await encryptApiKey(gemini, userId);
+      if (encrypted) {
+        await setDoc(
+          geminiDocRef,
+          { encrypted, updatedAt: new Date().toISOString(), version: '2.0.2' },
+          { merge: true }
+        );
+      }
     }
+    await saveAndSyncAllAiKeys(userId);
+    return { privateSynced: true };
+  } catch (err) {
+    // Do not fail the main cloud snapshot push if /users/{uid}/private/* rules are not yet deployed;
+    // the AES-256 encrypted bundle inside the main user document still preserves all keys securely.
+    console.warn('Private subcollection key sync skipped (using encrypted snapshot bundle):', err?.code || err?.message || err);
+    return { privateSynced: false, error: err };
   }
-  await saveAndSyncAllAiKeys(userId);
 }
 
-export async function pullAllApiKeysFromCloud(userId) {
-  if (!userId || userId === 'local_guest') return;
+export async function readApiKeysSnapshotFromCloud(userId, remoteUserData = null) {
+  const emptyResult = {
+    foundGemini: false,
+    foundAiKeys: false,
+    keys: {
+      gemini: '',
+      voiceKey: '',
+      providers: Object.fromEntries(AI_PROVIDERS_LIST_INIT()),
+    },
+  };
+  if (!userId || userId === 'local_guest') return emptyResult;
 
   const readServerOrCache = async (ref) => {
     try {
       return await getDocFromServer(ref);
-    } catch {
+    } catch (err) {
+      if (err?.code === 'permission-denied') throw err;
       return await getDoc(ref);
     }
   };
 
-  // 1. Gemini chat/widget key
+  let foundGemini = false;
+  let foundAiKeys = false;
+  let gemini = '';
+  let voiceKey = '';
+  const providers = Object.fromEntries(AI_PROVIDERS_LIST_INIT());
+
+  // 1. Try reading from /users/{uid}/private/* subcollection first
   try {
     const geminiSnap = await readServerOrCache(doc(db, 'users', userId, 'private', 'geminiKey'));
     if (geminiSnap.exists()) {
+      foundGemini = true;
       const data = geminiSnap.data();
       if (data?.encrypted) {
         const decrypted = (await decryptApiKey(data.encrypted, userId)).trim();
-        if (decrypted.length > 10) {
-          localStorage.setItem(GEMINI_API_KEY_STORAGE, decrypted);
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('landing_gemini_key_changed', {
-                detail: { key: decrypted, masked: maskApiKey(decrypted) },
-              })
-            );
-          }
-        }
-      } else if (data?.encrypted === null) {
-        localStorage.removeItem(GEMINI_API_KEY_STORAGE);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(
-            new CustomEvent('landing_gemini_key_changed', { detail: { key: '', masked: '' } })
-          );
-        }
+        if (decrypted.length > 10) gemini = decrypted;
       }
     }
   } catch (err) {
-    console.warn('Could not pull Gemini key from cloud:', err);
+    console.warn('Could not read private/geminiKey from cloud:', err?.code || err?.message);
   }
 
-  // 2. Voice key & other AI provider keys
   try {
     const aiKeysSnap = await readServerOrCache(doc(db, 'users', userId, 'private', 'aiKeys'));
     if (aiKeysSnap.exists()) {
+      foundAiKeys = true;
       const data = aiKeysSnap.data();
       if (data?.encrypted) {
         const decryptedJson = await decryptApiKey(data.encrypted, userId);
         if (decryptedJson) {
           const parsed = JSON.parse(decryptedJson);
           if (parsed && typeof parsed === 'object') {
-            const voiceKey = typeof parsed.voiceKey === 'string' ? parsed.voiceKey.trim() : '';
-            if (voiceKey) localStorage.setItem(VOICE_API_KEY_STORAGE, voiceKey);
-            else localStorage.removeItem(VOICE_API_KEY_STORAGE);
-
-            const providers = parsed.providers && typeof parsed.providers === 'object' ? parsed.providers : {};
+            voiceKey = typeof parsed.voiceKey === 'string' ? parsed.voiceKey.trim() : '';
+            const pMap = parsed.providers && typeof parsed.providers === 'object' ? parsed.providers : {};
             for (const id of AI_PROVIDER_KEY_IDS) {
-              const val = typeof providers[id] === 'string' ? providers[id].trim() : '';
-              if (val) localStorage.setItem(providerKeyName(id), val);
-              else localStorage.removeItem(providerKeyName(id));
+              providers[id] = typeof pMap[id] === 'string' ? pMap[id].trim() : '';
             }
           }
         }
-      } else if (data?.encrypted === null) {
-        localStorage.removeItem(VOICE_API_KEY_STORAGE);
-        for (const id of AI_PROVIDER_KEY_IDS) {
-          localStorage.removeItem(providerKeyName(id));
-        }
-      }
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('landing_ai_provider_key_changed', { detail: { provider: 'all' } }));
       }
     }
   } catch (err) {
-    console.warn('Could not pull provider API keys from cloud:', err);
+    console.warn('Could not read private/aiKeys from cloud:', err?.code || err?.message);
   }
+
+  // 2. Fallback / supplement from main user snapshot encryptedApiKeys bundle
+  const bundle = remoteUserData?.encryptedApiKeys;
+  if (bundle && typeof bundle === 'object') {
+    if (!foundGemini && 'gemini' in bundle) {
+      foundGemini = true;
+      if (bundle.gemini) {
+        const decrypted = (await decryptApiKey(bundle.gemini, userId)).trim();
+        if (decrypted.length > 10) gemini = decrypted;
+      }
+    }
+    if (!foundAiKeys && 'aiKeys' in bundle) {
+      foundAiKeys = true;
+      if (bundle.aiKeys) {
+        const decryptedJson = await decryptApiKey(bundle.aiKeys, userId);
+        if (decryptedJson) {
+          try {
+            const parsed = JSON.parse(decryptedJson);
+            if (parsed && typeof parsed === 'object') {
+              voiceKey = typeof parsed.voiceKey === 'string' ? parsed.voiceKey.trim() : '';
+              const pMap = parsed.providers && typeof parsed.providers === 'object' ? parsed.providers : {};
+              for (const id of AI_PROVIDER_KEY_IDS) {
+                providers[id] = typeof pMap[id] === 'string' ? pMap[id].trim() : '';
+              }
+            }
+          } catch {
+            // ignore malformed payload
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    foundGemini,
+    foundAiKeys,
+    keys: { gemini, voiceKey, providers },
+  };
+}
+
+function AI_PROVIDERS_LIST_INIT() {
+  return AI_PROVIDER_KEY_IDS.map((id) => [id, '']);
+}
+
+export async function pullAllApiKeysFromCloud(userId, remoteUserData = null) {
+  if (!userId || userId === 'local_guest') return;
+
+  const currentLocal = getAllLocalAiKeys();
+  const { foundGemini, foundAiKeys, keys } = await readApiKeysSnapshotFromCloud(userId, remoteUserData);
+
+  if (!foundGemini && !foundAiKeys) {
+    return;
+  }
+
+  applyApiKeysLocally({
+    gemini: foundGemini ? keys.gemini : currentLocal.gemini,
+    voiceKey: foundAiKeys ? keys.voiceKey : currentLocal.voiceKey,
+    providers: foundAiKeys ? keys.providers : currentLocal.providers,
+  });
 }

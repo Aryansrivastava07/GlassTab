@@ -4,7 +4,7 @@ import {
     getDoc,
     getDocFromServer
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { auth, db } from '../firebase';
 import {
     getCachedUserData,
     cacheUserData,
@@ -14,7 +14,7 @@ import {
     updateCachedUserData,
     clearUserCache
 } from '../utils/cacheService';
-import { getLocalMedia } from '../utils/localMediaDb';
+import { getLocalMedia, deleteLocalMedia } from '../utils/localMediaDb';
 import { syncMediaToCloud } from './mediaService';
 import { getStoredFeatures, saveStoredFeatures } from '../utils/featureToggleService';
 import { getGlassTheme, saveGlassTheme } from '../utils/glassThemeService';
@@ -22,8 +22,17 @@ import { getClockPreferences, saveAllClockPreferences } from '../utils/clockPref
 import { getWallpaperMode, setWallpaperMode } from '../components/DailyWallpaper';
 import { getAiSettings, saveAiSettings } from './aiProviderService';
 import { getCustomCharacters, CUSTOM_CHARACTERS_STORAGE_KEY } from './aiChatService';
-import { pushAllApiKeysToCloud, pullAllApiKeysFromCloud } from './secureKeyService';
+import {
+    pushAllApiKeysToCloud,
+    pullAllApiKeysFromCloud,
+    buildEncryptedApiKeysBundle,
+    readApiKeysSnapshotFromCloud,
+    applyApiKeysLocally,
+    getAllLocalAiKeys,
+    maskApiKey,
+} from './secureKeyService';
 import { runWithoutDirtyTracking } from '../utils/syncDirty';
+import { diffSyncSnapshots, buildResolvedSnapshot } from '../utils/syncMerge';
 
 // Local reactive event dispatchers for instant 0ms UI updates across components (manual & configurable auto cloud sync)
 const GUEST_DISPATCH_EVENT = 'landing_page_guest_data_changed';
@@ -92,6 +101,16 @@ const readWidgetDragEnabled = () => {
     } catch {
         return false;
     }
+};
+
+const readStoredWidgetLayoutRaw = (userId, fallbackLayout = null) => {
+    try {
+        const raw = localStorage.getItem(`landing_widget_layout_${userId}`);
+        if (raw) return JSON.parse(raw);
+    } catch {
+        // ignore
+    }
+    return fallbackLayout || null;
 };
 
 const notifyLocalListeners = (userId, data) => {
@@ -163,23 +182,84 @@ export const DEFAULT_GUEST_DATA = {
     wallpaperType: 'image',
     wallpaperMediaId: null,
     widgetLayout: null,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
+    createdAt: null,
+    updatedAt: null
 };
 
 const getUserDoc = (userId) => doc(db, 'users', userId);
+
+const parseIsoMs = (iso) => {
+    if (!iso) return 0;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : 0;
+};
+
+const ensureFirebaseAuthSession = async (userId) => {
+    if (!userId || userId === 'local_guest') {
+        const err = new Error('Sign in with your account first to sync with cloud.');
+        err.code = 'auth/unauthenticated';
+        throw err;
+    }
+    if (typeof auth?.authStateReady === 'function') {
+        await auth.authStateReady();
+    }
+    if (!auth?.currentUser || auth.currentUser.uid !== userId) {
+        const err = new Error('Your sign-in session expired or is missing. Please sign out and sign in again to sync.');
+        err.code = 'auth/session-expired';
+        throw err;
+    }
+    return auth.currentUser;
+};
+
+const runWithPermissionRetry = async (userId, operation) => {
+    const firebaseUser = await ensureFirebaseAuthSession(userId);
+    try {
+        return await operation();
+    } catch (err) {
+        if (err?.code === 'permission-denied') {
+            try {
+                await firebaseUser.getIdToken(true);
+                return await operation();
+            } catch (retryErr) {
+                if (retryErr?.code === 'permission-denied') {
+                    const wrapped = new Error(
+                        'Cloud permission denied. Please verify your Firestore Security Rules allow authenticated read/write on users/{uid}, or sign out and sign in again.'
+                    );
+                    wrapped.code = 'permission-denied';
+                    throw wrapped;
+                }
+                throw retryErr;
+            }
+        }
+        throw err;
+    }
+};
+
+const fetchRemoteUserDoc = async (userId, { allowCacheFallback = false } = {}) => {
+    return runWithPermissionRetry(userId, async () => {
+        try {
+            return await getDocFromServer(getUserDoc(userId));
+        } catch (err) {
+            if (!allowCacheFallback || err?.code === 'permission-denied' || err?.code?.startsWith?.('auth/')) {
+                throw err;
+            }
+            return await getDoc(getUserDoc(userId));
+        }
+    });
+};
 
 // Ensure local DB has baseline data synchronously (0ms, zero automatic cloud reads/writes)
 export const getOrSeedLocalData = (userId) => {
     const uid = userId || 'local_guest';
     let cached = getCachedUserData(uid);
     if (!cached) {
-        // Also seed from guest data if signing in locally for the first time
+        // Seed from guest only if guest actually made edits; otherwise keep clean unedited default state
         const guest = uid !== 'local_guest' ? getCachedUserData('local_guest') : null;
         const now = new Date().toISOString();
-        cached = guest
-            ? { ...DEFAULT_GUEST_DATA, ...guest, updatedAt: guest.updatedAt || now }
-            : { ...DEFAULT_GUEST_DATA, createdAt: now, updatedAt: now };
+        const guestHasEdits = Boolean(guest && !guest._isDefaultSeed && guest.updatedAt);
+        cached = guestHasEdits
+            ? { ...DEFAULT_GUEST_DATA, ...guest, _isDefaultSeed: false, updatedAt: guest.updatedAt }
+            : { ...DEFAULT_GUEST_DATA, createdAt: now, updatedAt: null, _isDefaultSeed: true };
         cacheUserData(uid, cached);
     }
     return cached;
@@ -190,8 +270,8 @@ export const touchLocalUserData = (userId) => {
     const uid = userId || 'local_guest';
     const existing = getOrSeedLocalData(uid);
     const now = new Date().toISOString();
-    const updated = { ...existing, updatedAt: now };
-    updateCachedUserData(uid, { updatedAt: now });
+    const updated = { ...existing, updatedAt: now, _isDefaultSeed: false };
+    updateCachedUserData(uid, { updatedAt: now, _isDefaultSeed: false });
     if (typeof window !== 'undefined') {
         window.dispatchEvent(
             new CustomEvent(SYNC_STATUS_EVENT, {
@@ -222,7 +302,7 @@ export const addSpeedDial = async (userId, speedDial) => {
         createdAt: now
     };
     const updatedSpeedDials = [...(data.speedDials || []), newSpeedDial];
-    const updated = { ...data, speedDials: updatedSpeedDials, updatedAt: now };
+    const updated = { ...data, speedDials: updatedSpeedDials, updatedAt: now, _isDefaultSeed: false };
 
     updateCachedSpeedDials(uid, updatedSpeedDials);
     cacheUserData(uid, updated);
@@ -237,7 +317,7 @@ export const moveSpeedDials = (userId, ids, folder) => {
     const data = getOrSeedLocalData(uid);
     const selected = new Set(ids);
     const speedDials = data.speedDials.map(item => selected.has(item.id) ? { ...item, folder: folder.trim() } : item);
-    const updated = { ...data, speedDials, updatedAt: new Date().toISOString() };
+    const updated = { ...data, speedDials, updatedAt: new Date().toISOString(), _isDefaultSeed: false };
     updateCachedSpeedDials(uid, speedDials);
     cacheUserData(uid, updated);
     notifyLocalListeners(uid, updated);
@@ -249,7 +329,7 @@ export const deleteSpeedDial = async (userId, speedDialId) => {
     const data = getOrSeedLocalData(uid);
     const now = new Date().toISOString();
     const updatedSpeedDials = (data.speedDials || []).filter((dial) => dial.id !== speedDialId);
-    const updated = { ...data, speedDials: updatedSpeedDials, updatedAt: now };
+    const updated = { ...data, speedDials: updatedSpeedDials, updatedAt: now, _isDefaultSeed: false };
 
     updateCachedSpeedDials(uid, updatedSpeedDials);
     cacheUserData(uid, updated);
@@ -267,7 +347,7 @@ export const addFavorite = async (userId, favorite) => {
         createdAt: now
     };
     const updatedFavorites = [...(data.favorites || []), newFavorite];
-    const updated = { ...data, favorites: updatedFavorites, updatedAt: now };
+    const updated = { ...data, favorites: updatedFavorites, updatedAt: now, _isDefaultSeed: false };
 
     updateCachedFavorites(uid, updatedFavorites);
     cacheUserData(uid, updated);
@@ -282,7 +362,7 @@ export const deleteFavorite = async (userId, favoriteId) => {
     const data = getOrSeedLocalData(uid);
     const now = new Date().toISOString();
     const updatedFavorites = (data.favorites || []).filter((fav) => fav.id !== favoriteId);
-    const updated = { ...data, favorites: updatedFavorites, updatedAt: now };
+    const updated = { ...data, favorites: updatedFavorites, updatedAt: now, _isDefaultSeed: false };
 
     updateCachedFavorites(uid, updatedFavorites);
     cacheUserData(uid, updated);
@@ -297,7 +377,8 @@ export const updateWallpaper = async (userId, wallpaperUrl, extraMeta = {}) => {
     const patch = {
         wallpaper: wallpaperUrl,
         ...extraMeta,
-        updatedAt: now
+        updatedAt: now,
+        _isDefaultSeed: false,
     };
     const updated = { ...data, ...patch };
 
@@ -313,7 +394,8 @@ export const updateUserData = async (userId, userData) => {
     const now = new Date().toISOString();
     const payload = {
         ...userData,
-        updatedAt: now
+        updatedAt: now,
+        _isDefaultSeed: false,
     };
     const merged = { ...existing, ...payload };
 
@@ -372,14 +454,138 @@ export const clearUserCacheOnLogout = (userId) => {
     }
 };
 
-const parseIsoMs = (iso) => {
-    if (!iso) return 0;
-    const ms = Date.parse(iso);
-    return Number.isFinite(ms) ? ms : 0;
+export const buildLocalSyncSnapshot = (userId) => {
+    const localData = getOrSeedLocalData(userId);
+    const customWidgets = Array.isArray(localData.customWidgets) ? localData.customWidgets : [];
+    const currentLayout = readStoredWidgetLayoutRaw(userId, localData.widgetLayout || null);
+
+    let weatherCity = null;
+    try {
+        weatherCity = localStorage.getItem('weather_city') || null;
+    } catch {
+        weatherCity = null;
+    }
+
+    return sanitizeForFirestore({
+        ...DEFAULT_GUEST_DATA,
+        ...localData,
+        speedDials: Array.isArray(localData.speedDials) ? localData.speedDials : DEFAULT_GUEST_DATA.speedDials,
+        favorites: Array.isArray(localData.favorites) ? localData.favorites : DEFAULT_GUEST_DATA.favorites,
+        todos: Array.isArray(localData.todos) ? localData.todos : [],
+        notes: Array.isArray(localData.notes) ? localData.notes : [],
+        vaultNotes: Array.isArray(localData.vaultNotes) ? localData.vaultNotes : [],
+        customWidgets,
+        customWidgetStores: readCustomWidgetStores(customWidgets),
+        wallpaper: localData.wallpaper || null,
+        wallpaperId: localData.wallpaperId || null,
+        wallpaperType: localData.wallpaperType || 'image',
+        wallpaperMediaId: localData.wallpaperMediaId || null,
+        wallpaperMode: getWallpaperMode(),
+        widgetLayout: currentLayout,
+        widgetDragEnabled: readWidgetDragEnabled(),
+        features: getStoredFeatures(),
+        glassTheme: getGlassTheme(userId),
+        clockPreferences: getClockPreferences(),
+        dailyFocus: readDailyFocus(userId) ?? localData.dailyFocus ?? null,
+        weatherCity: weatherCity,
+        aiSettings: getAiSettings(),
+        aiCustomCharacters: getCustomCharacters(),
+    });
+};
+
+const applySnapshotLocally = (userId, sourceData, timestamp) => {
+    const merged = {
+        ...DEFAULT_GUEST_DATA,
+        ...sourceData,
+        speedDials: Array.isArray(sourceData.speedDials) ? sourceData.speedDials : DEFAULT_GUEST_DATA.speedDials,
+        favorites: Array.isArray(sourceData.favorites) ? sourceData.favorites : DEFAULT_GUEST_DATA.favorites,
+        todos: Array.isArray(sourceData.todos) ? sourceData.todos : [],
+        notes: Array.isArray(sourceData.notes) ? sourceData.notes : [],
+        vaultNotes: Array.isArray(sourceData.vaultNotes) ? sourceData.vaultNotes : [],
+        customWidgets: Array.isArray(sourceData.customWidgets) ? sourceData.customWidgets : [],
+        updatedAt: timestamp,
+        _isDefaultSeed: false,
+    };
+
+    cacheUserData(userId, merged);
+
+    runWithoutDirtyTracking(() => {
+        try {
+            if (merged.widgetLayout && typeof merged.widgetLayout === 'object') {
+                localStorage.setItem(
+                    `landing_widget_layout_${userId}`,
+                    JSON.stringify(merged.widgetLayout)
+                );
+            } else {
+                localStorage.removeItem(`landing_widget_layout_${userId}`);
+            }
+
+            if (typeof sourceData.widgetDragEnabled === 'boolean') {
+                localStorage.setItem('landing_widget_drag_enabled', JSON.stringify(sourceData.widgetDragEnabled));
+            }
+
+            if (sourceData.features && typeof sourceData.features === 'object') {
+                saveStoredFeatures(sourceData.features);
+            }
+
+            if (sourceData.glassTheme && typeof sourceData.glassTheme === 'object') {
+                saveGlassTheme(userId, sourceData.glassTheme);
+            }
+
+            if (sourceData.clockPreferences && typeof sourceData.clockPreferences === 'object') {
+                saveAllClockPreferences(sourceData.clockPreferences);
+            }
+
+            if (typeof sourceData.wallpaperMode === 'string') {
+                setWallpaperMode(sourceData.wallpaperMode);
+            }
+
+            const focusKey = `glasstab_focus_${userId}`;
+            if (sourceData.dailyFocus && typeof sourceData.dailyFocus === 'object' && sourceData.dailyFocus.text) {
+                localStorage.setItem(focusKey, JSON.stringify(sourceData.dailyFocus));
+            } else if ('dailyFocus' in sourceData) {
+                localStorage.removeItem(focusKey);
+            }
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new Event('glasstab_focus_changed'));
+            }
+
+            if (typeof sourceData.weatherCity === 'string' && sourceData.weatherCity.trim()) {
+                localStorage.setItem('weather_city', sourceData.weatherCity.trim());
+                if (typeof window !== 'undefined') {
+                    window.dispatchEvent(
+                        new CustomEvent('landing_weather_city_sync', { detail: { city: sourceData.weatherCity.trim() } })
+                    );
+                }
+            } else if ('weatherCity' in sourceData) {
+                localStorage.removeItem('weather_city');
+            }
+
+            if (sourceData.customWidgetStores && typeof sourceData.customWidgetStores === 'object') {
+                for (const [widgetId, storeObj] of Object.entries(sourceData.customWidgetStores)) {
+                    if (storeObj && typeof storeObj === 'object') {
+                        localStorage.setItem(`${WIDGET_STORE_PREFIX}${widgetId}`, JSON.stringify(storeObj));
+                    }
+                }
+            }
+
+            if (sourceData.aiSettings && typeof sourceData.aiSettings === 'object') {
+                saveAiSettings(sourceData.aiSettings);
+            }
+
+            if (Array.isArray(sourceData.aiCustomCharacters)) {
+                localStorage.setItem(CUSTOM_CHARACTERS_STORAGE_KEY, JSON.stringify(sourceData.aiCustomCharacters));
+            }
+        } catch {
+            // ignore
+        }
+    });
+
+    return merged;
 };
 
 /**
- * Non-destructively inspect Firebase vs Local timestamps without altering local state.
+ * Non-destructively inspect Firebase vs Local state without altering local data.
  */
 export const checkCloudSyncStatus = async (userId) => {
     if (!userId || userId === 'local_guest') {
@@ -394,15 +600,10 @@ export const checkCloudSyncStatus = async (userId) => {
     }
 
     const localData = getOrSeedLocalData(userId);
-    const localUpdatedAt = localData?.updatedAt || null;
+    const localUpdatedAt = localData?._isDefaultSeed ? null : (localData?.updatedAt || null);
     const meta = getCloudSyncMeta(userId);
 
-    let snap;
-    try {
-        snap = await getDocFromServer(getUserDoc(userId));
-    } catch {
-        snap = await getDoc(getUserDoc(userId));
-    }
+    const snap = await fetchRemoteUserDoc(userId, { allowCacheFallback: true });
 
     if (!snap.exists()) {
         return {
@@ -423,18 +624,24 @@ export const checkCloudSyncStatus = async (userId) => {
     const localMs = parseIsoMs(localUpdatedAt);
     const remoteMs = parseIsoMs(remoteUpdatedAt);
 
+    const localSnap = buildLocalSyncSnapshot(userId);
+    const contentDiff = diffSyncSnapshots(localSnap, remoteData);
+
     let status = 'in_sync';
-    if (!baseMs) {
-        if (remoteMs > localMs) status = 'cloud_newer';
-        else if (localMs > remoteMs) status = 'local_newer';
-        else status = 'in_sync';
+    if (!contentDiff.hasConflicts) {
+        status = 'in_sync';
+    } else if (!baseMs) {
+        if (!localMs && remoteMs > 0) status = 'cloud_newer';
+        else if (localMs > 0 && remoteMs > 0) status = 'diverged';
+        else if (remoteMs > localMs) status = 'cloud_newer';
+        else status = 'local_newer';
     } else {
         const localChanged = localMs > baseMs;
         const remoteChanged = remoteMs > baseMs;
         if (localChanged && remoteChanged) status = 'diverged';
         else if (remoteChanged) status = 'cloud_newer';
         else if (localChanged) status = 'local_newer';
-        else status = 'in_sync';
+        else status = 'local_newer';
     }
 
     return {
@@ -443,7 +650,93 @@ export const checkCloudSyncStatus = async (userId) => {
         remoteUpdatedAt,
         remoteSyncedAt,
         baseCloudUpdatedAt: meta.baseCloudUpdatedAt || null,
+        conflictCount: contentDiff.conflicts.length,
         status,
+    };
+};
+
+/**
+ * Inspect whether clicking Push Local has merge conflicts with the cloud snapshot.
+ */
+export const inspectPushConflicts = async (userId) => {
+    const snap = await fetchRemoteUserDoc(userId, { allowCacheFallback: false });
+    const localData = getOrSeedLocalData(userId);
+    const localUpdatedAt = localData?._isDefaultSeed ? null : (localData?.updatedAt || null);
+
+    if (!snap.exists()) {
+        return {
+            needsResolution: false,
+            hasRemote: false,
+            alreadyInSync: false,
+            localUpdatedAt,
+            remoteUpdatedAt: null,
+        };
+    }
+
+    const remoteData = snap.data() || {};
+    const remoteUpdatedAt = remoteData.updatedAt || remoteData.syncedAt || null;
+    const remoteSyncedAt = remoteData.syncedAt || remoteData.updatedAt || null;
+    const meta = getCloudSyncMeta(userId);
+
+    const baseMs = parseIsoMs(meta.baseCloudUpdatedAt);
+    const remoteMs = parseIsoMs(remoteUpdatedAt);
+
+    const [localSnap, remoteApiKeysRes] = await Promise.all([
+        Promise.resolve(buildLocalSyncSnapshot(userId)),
+        readApiKeysSnapshotFromCloud(userId, remoteData),
+    ]);
+    const localApiKeys = getAllLocalAiKeys();
+
+    const diff = diffSyncSnapshots(localSnap, remoteData, {
+        localApiKeys,
+        remoteApiKeys: remoteApiKeysRes.keys,
+        maskKey: maskApiKey,
+    });
+
+    if (!diff.hasConflicts) {
+        if (remoteUpdatedAt) {
+            saveCloudSyncMeta(userId, {
+                baseCloudUpdatedAt: remoteUpdatedAt,
+                remoteSyncedAt: remoteSyncedAt || remoteUpdatedAt,
+            });
+        }
+        return {
+            needsResolution: false,
+            hasRemote: true,
+            alreadyInSync: true,
+            localUpdatedAt,
+            remoteUpdatedAt,
+            remoteSyncedAt,
+        };
+    }
+
+    // Fast-forward push if cloud hasn't changed since our last synced base
+    if (baseMs > 0 && remoteMs <= baseMs) {
+        return {
+            needsResolution: false,
+            hasRemote: true,
+            alreadyInSync: false,
+            localUpdatedAt,
+            remoteUpdatedAt,
+            remoteSyncedAt,
+        };
+    }
+
+    return {
+        needsResolution: true,
+        hasRemote: true,
+        alreadyInSync: false,
+        userId,
+        localUpdatedAt,
+        remoteUpdatedAt,
+        remoteSyncedAt,
+        baseCloudUpdatedAt: meta.baseCloudUpdatedAt || null,
+        localSnapshot: localSnap,
+        remoteSnapshot: remoteData,
+        localApiKeys,
+        remoteApiKeys: remoteApiKeysRes.keys,
+        conflicts: diff.conflicts,
+        matchingCategories: diff.matchingCategories,
     };
 };
 
@@ -458,12 +751,7 @@ export const pullFromAccount = async (userId) => {
         throw new Error('Sign in with your account first to pull from cloud.');
     }
 
-    let snap;
-    try {
-        snap = await getDocFromServer(getUserDoc(userId));
-    } catch {
-        snap = await getDoc(getUserDoc(userId));
-    }
+    const snap = await fetchRemoteUserDoc(userId, { allowCacheFallback: false });
 
     if (!snap.exists()) {
         throw new Error('No synced cloud snapshot found yet. Push from a browser first.');
@@ -471,91 +759,9 @@ export const pullFromAccount = async (userId) => {
 
     const remoteData = snap.data() || {};
     const remoteTs = remoteData.updatedAt || remoteData.syncedAt || new Date().toISOString();
-    const merged = {
-        ...DEFAULT_GUEST_DATA,
-        ...remoteData,
-        speedDials: Array.isArray(remoteData.speedDials) ? remoteData.speedDials : DEFAULT_GUEST_DATA.speedDials,
-        favorites: Array.isArray(remoteData.favorites) ? remoteData.favorites : DEFAULT_GUEST_DATA.favorites,
-        todos: Array.isArray(remoteData.todos) ? remoteData.todos : [],
-        notes: Array.isArray(remoteData.notes) ? remoteData.notes : [],
-        vaultNotes: Array.isArray(remoteData.vaultNotes) ? remoteData.vaultNotes : [],
-        customWidgets: Array.isArray(remoteData.customWidgets) ? remoteData.customWidgets : [],
-        updatedAt: remoteTs,
-    };
+    const merged = applySnapshotLocally(userId, remoteData, remoteTs);
 
-    cacheUserData(userId, merged);
-
-    runWithoutDirtyTracking(() => {
-        try {
-            if (merged.widgetLayout && typeof merged.widgetLayout === 'object') {
-                localStorage.setItem(
-                    `landing_widget_layout_${userId}`,
-                    JSON.stringify(merged.widgetLayout)
-                );
-            } else {
-                localStorage.removeItem(`landing_widget_layout_${userId}`);
-            }
-
-            if (typeof remoteData.widgetDragEnabled === 'boolean') {
-                localStorage.setItem('landing_widget_drag_enabled', JSON.stringify(remoteData.widgetDragEnabled));
-            }
-
-            if (remoteData.features && typeof remoteData.features === 'object') {
-                saveStoredFeatures(remoteData.features);
-            }
-
-            if (remoteData.glassTheme && typeof remoteData.glassTheme === 'object') {
-                saveGlassTheme(userId, remoteData.glassTheme);
-            }
-
-            if (remoteData.clockPreferences && typeof remoteData.clockPreferences === 'object') {
-                saveAllClockPreferences(remoteData.clockPreferences);
-            }
-
-            if (typeof remoteData.wallpaperMode === 'string') {
-                setWallpaperMode(remoteData.wallpaperMode);
-            }
-
-            const focusKey = `glasstab_focus_${userId}`;
-            if (remoteData.dailyFocus && typeof remoteData.dailyFocus === 'object' && remoteData.dailyFocus.text) {
-                localStorage.setItem(focusKey, JSON.stringify(remoteData.dailyFocus));
-            } else if ('dailyFocus' in remoteData) {
-                localStorage.removeItem(focusKey);
-            }
-            if (typeof window !== 'undefined') {
-                window.dispatchEvent(new Event('glasstab_focus_changed'));
-            }
-
-            if (typeof remoteData.weatherCity === 'string' && remoteData.weatherCity.trim()) {
-                localStorage.setItem('weather_city', remoteData.weatherCity.trim());
-                if (typeof window !== 'undefined') {
-                    window.dispatchEvent(
-                        new CustomEvent('landing_weather_city_sync', { detail: { city: remoteData.weatherCity.trim() } })
-                    );
-                }
-            }
-
-            if (remoteData.customWidgetStores && typeof remoteData.customWidgetStores === 'object') {
-                for (const [widgetId, storeObj] of Object.entries(remoteData.customWidgetStores)) {
-                    if (storeObj && typeof storeObj === 'object') {
-                        localStorage.setItem(`${WIDGET_STORE_PREFIX}${widgetId}`, JSON.stringify(storeObj));
-                    }
-                }
-            }
-
-            if (remoteData.aiSettings && typeof remoteData.aiSettings === 'object') {
-                saveAiSettings(remoteData.aiSettings);
-            }
-
-            if (Array.isArray(remoteData.aiCustomCharacters)) {
-                localStorage.setItem(CUSTOM_CHARACTERS_STORAGE_KEY, JSON.stringify(remoteData.aiCustomCharacters));
-            }
-        } catch {
-            // ignore
-        }
-    });
-
-    await pullAllApiKeysFromCloud(userId);
+    await pullAllApiKeysFromCloud(userId, remoteData);
 
     saveCloudSyncMeta(userId, {
         baseCloudUpdatedAt: remoteTs,
@@ -586,26 +792,14 @@ export const pullFromAccount = async (userId) => {
  * daily focus, custom widgets & stores, weather city, AI settings/characters, and encrypted API keys)
  * to Firebase so other browsers can pull it. AI Studio chat threads stay local.
  */
-export const pushToAccount = async (userId) => {
-    if (!userId || userId === 'local_guest') {
-        throw new Error('Sign in with your account first to push to cloud.');
-    }
+export const pushToAccount = async (userId, { minTimestampMs = 0 } = {}) => {
+    await ensureFirebaseAuthSession(userId);
 
-    const localData = getOrSeedLocalData(userId);
-
-    // Ensure latest widgetLayout from localStorage is captured
-    let currentLayout = localData.widgetLayout || null;
-    try {
-        const rawLayout = localStorage.getItem(`landing_widget_layout_${userId}`);
-        if (rawLayout) currentLayout = JSON.parse(rawLayout);
-    } catch {
-        // ignore
-    }
-
-    let wallpaperUrl = localData.wallpaper || null;
-    let wallpaperMediaId = localData.wallpaperMediaId || null;
-    let wallpaperType = localData.wallpaperType || 'image';
-    const wallpaperId = localData.wallpaperId || null;
+    const baseSnapshot = buildLocalSyncSnapshot(userId);
+    let wallpaperUrl = baseSnapshot.wallpaper || null;
+    let wallpaperMediaId = baseSnapshot.wallpaperMediaId || null;
+    let wallpaperType = baseSnapshot.wallpaperType || 'image';
+    const wallpaperId = baseSnapshot.wallpaperId || null;
     let wallpaperUploadNote = null;
 
     // If user uploaded a local image/video wallpaper that hasn't been uploaded to cloud yet, upload it on Push
@@ -627,55 +821,150 @@ export const pushToAccount = async (userId) => {
         }
     }
 
-    const now = new Date().toISOString();
-    const localUpdatedAt = localData.updatedAt || now;
-    const customWidgets = Array.isArray(localData.customWidgets) ? localData.customWidgets : [];
+    const pushMs = Math.max(Date.now(), minTimestampMs, parseIsoMs(baseSnapshot.updatedAt));
+    const pushTimestamp = new Date(pushMs).toISOString();
+    const encryptedApiKeys = await buildEncryptedApiKeysBundle(userId);
 
     const fullSnapshot = sanitizeForFirestore({
-        ...DEFAULT_GUEST_DATA,
-        ...localData,
-        todos: Array.isArray(localData.todos) ? localData.todos : [],
-        notes: Array.isArray(localData.notes) ? localData.notes : [],
-        vaultNotes: Array.isArray(localData.vaultNotes) ? localData.vaultNotes : [],
-        customWidgets,
-        customWidgetStores: readCustomWidgetStores(customWidgets),
+        ...baseSnapshot,
         wallpaper: wallpaperUrl,
         wallpaperId,
         wallpaperType,
         wallpaperMediaId,
-        wallpaperMode: getWallpaperMode(),
-        widgetLayout: currentLayout,
-        widgetDragEnabled: readWidgetDragEnabled(),
-        features: getStoredFeatures(),
-        glassTheme: getGlassTheme(userId),
-        clockPreferences: getClockPreferences(),
-        dailyFocus: readDailyFocus(userId) ?? localData.dailyFocus ?? null,
-        weatherCity: (() => {
-            try { return localStorage.getItem('weather_city') || null; } catch { return null; }
-        })(),
-        aiSettings: getAiSettings(),
-        aiCustomCharacters: getCustomCharacters(),
-        updatedAt: localUpdatedAt,
-        syncedAt: now,
+        encryptedApiKeys,
+        updatedAt: pushTimestamp,
+        syncedAt: pushTimestamp,
     });
+    delete fullSnapshot._isDefaultSeed;
 
-    await setDoc(getUserDoc(userId), fullSnapshot);
+    await runWithPermissionRetry(userId, () => setDoc(getUserDoc(userId), fullSnapshot));
     await pushAllApiKeysToCloud(userId);
 
-    cacheUserData(userId, fullSnapshot);
+    const cachedSnapshot = { ...fullSnapshot, _isDefaultSeed: false };
+    cacheUserData(userId, cachedSnapshot);
     saveCloudSyncMeta(userId, {
-        baseCloudUpdatedAt: localUpdatedAt,
-        lastPushedAt: now,
-        remoteSyncedAt: now,
+        baseCloudUpdatedAt: pushTimestamp,
+        lastPushedAt: pushTimestamp,
+        remoteSyncedAt: pushTimestamp,
     });
-    notifyLocalListeners(userId, fullSnapshot);
+    notifyLocalListeners(userId, cachedSnapshot);
 
     return {
         pushed: true,
-        updatedAt: localUpdatedAt,
-        syncedAt: now,
+        updatedAt: pushTimestamp,
+        syncedAt: pushTimestamp,
         wallpaperUploadNote,
-        userData: fullSnapshot,
+        userData: cachedSnapshot,
+    };
+};
+
+/**
+ * Apply user's per-category conflict choices and sync both Local & Cloud.
+ */
+export const resolveAndSyncPush = async (userId, inspection, choices = {}) => {
+    await ensureFirebaseAuthSession(userId);
+
+    const { snapshot, apiKeysChoice, allCloud } = buildResolvedSnapshot(
+        inspection.localSnapshot,
+        inspection.remoteSnapshot,
+        inspection.conflicts,
+        choices
+    );
+
+    if (allCloud) {
+        const pulled = await pullFromAccount(userId);
+        return {
+            action: 'pulled',
+            updatedAt: pulled.remoteUpdatedAt,
+            syncedAt: pulled.remoteSyncedAt,
+            userData: pulled.userData,
+        };
+    }
+
+    let wallpaperUrl = snapshot.wallpaper || null;
+    let wallpaperMediaId = snapshot.wallpaperMediaId || null;
+    let wallpaperType = snapshot.wallpaperType || 'image';
+    const wallpaperId = snapshot.wallpaperId || null;
+    let wallpaperUploadNote = null;
+
+    const wallpaperChoice = choices.wallpaper || 'local';
+    if (wallpaperChoice === 'cloud') {
+        // Clear any conflicting local uploaded media when user explicitly picked cloud wallpaper
+        await deleteLocalMedia(`wallpaper_${userId}`).catch(() => {});
+        try {
+            localStorage.removeItem(`landing_wallpaper_meta_${userId}`);
+        } catch {
+            // ignore
+        }
+    } else if (wallpaperId && wallpaperId !== 'preset_default' && !wallpaperUrl && !wallpaperMediaId) {
+        const localKey = `wallpaper_${userId}`;
+        const localRec = await getLocalMedia(localKey);
+        if (localRec?.blob) {
+            const syncRes = await syncMediaToCloud({
+                uid: userId,
+                file: localRec.blob,
+                scope: 'wallpaper',
+                mediaId: wallpaperId,
+                localKey,
+            });
+            wallpaperUrl = syncRes.remoteUrl || null;
+            wallpaperMediaId = syncRes.firestoreMediaId || null;
+            wallpaperType = localRec.mediaType || wallpaperType;
+            wallpaperUploadNote = syncRes.note || null;
+        }
+    }
+
+    if (apiKeysChoice === 'cloud' && inspection.remoteApiKeys) {
+        applyApiKeysLocally(inspection.remoteApiKeys);
+    }
+
+    const minMs = Math.max(
+        Date.now(),
+        parseIsoMs(inspection.remoteUpdatedAt) + 1,
+        parseIsoMs(inspection.localUpdatedAt) + 1
+    );
+    const pushTimestamp = new Date(minMs).toISOString();
+    const encryptedApiKeys = await buildEncryptedApiKeysBundle(userId);
+
+    const finalSnapshot = sanitizeForFirestore({
+        ...DEFAULT_GUEST_DATA,
+        ...snapshot,
+        wallpaper: wallpaperUrl,
+        wallpaperId,
+        wallpaperType,
+        wallpaperMediaId,
+        encryptedApiKeys,
+        updatedAt: pushTimestamp,
+        syncedAt: pushTimestamp,
+    });
+    delete finalSnapshot._isDefaultSeed;
+
+    await runWithPermissionRetry(userId, () => setDoc(getUserDoc(userId), finalSnapshot));
+    await pushAllApiKeysToCloud(userId);
+
+    const mergedLocal = applySnapshotLocally(userId, finalSnapshot, pushTimestamp);
+    saveCloudSyncMeta(userId, {
+        baseCloudUpdatedAt: pushTimestamp,
+        lastPushedAt: pushTimestamp,
+        lastPulledAt: pushTimestamp,
+        remoteSyncedAt: pushTimestamp,
+    });
+
+    notifyLocalListeners(userId, mergedLocal);
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+            new CustomEvent('landing_force_account_sync', {
+                detail: { userId, userData: mergedLocal },
+            })
+        );
+    }
+
+    return {
+        action: 'merged',
+        updatedAt: pushTimestamp,
+        syncedAt: pushTimestamp,
+        wallpaperUploadNote,
+        userData: mergedLocal,
     };
 };
 

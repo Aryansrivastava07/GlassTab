@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 
 const FOCUSABLE = 'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 const dialogs = [];
@@ -8,19 +8,36 @@ export default function useDialogFocus(ref, isOpen, onClose) {
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
-  useEffect(() => {
+  // Layout effect registers the dialog before MutationObserver microtasks run for newly mounted portals.
+  useLayoutEffect(() => {
     const dialog = ref.current;
     if (!isOpen || !dialog) return;
     const previous = document.activeElement;
     const hidden = [];
     dialogs.push(dialog);
     const isTopmost = () => dialogs.filter(item => !dialogs.some(other => item !== other && item.contains(other))).at(-1) === dialog;
+    const clearAncestorInert = () => {
+      let el = dialog;
+      while (el && el !== document.body) {
+        if (el instanceof HTMLElement && el.inert) el.inert = false;
+        el = el.parentElement;
+      }
+    };
     const isolate = () => {
       if (!isTopmost()) return;
+      clearAncestorInert();
+      const higherDialogs = dialogs.slice(dialogs.indexOf(dialog) + 1);
       let branch = dialog;
       while (branch.parentElement && branch !== document.body) {
         for (const sibling of branch.parentElement.children) {
-          if (sibling === branch || !(sibling instanceof HTMLElement) || sibling.inert) continue;
+          if (
+            sibling === branch ||
+            !(sibling instanceof HTMLElement) ||
+            sibling.inert ||
+            higherDialogs.some(other => sibling === other || sibling.contains(other))
+          ) {
+            continue;
+          }
           sibling.inert = true;
           hidden.push(sibling);
         }

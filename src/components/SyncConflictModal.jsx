@@ -644,7 +644,7 @@ const SyncConflictModal = ({ isOpen, conflictData, onCancel, onResolve }) => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
-  useDialogFocus(dialogRef, isOpen, () => {
+  useDialogFocus(dialogRef, Boolean(isOpen && conflictData), () => {
     if (!submitting) onCancel();
   });
 
@@ -715,7 +715,7 @@ const SyncConflictModal = ({ isOpen, conflictData, onCancel, onResolve }) => {
         className="w-full max-w-4xl max-h-[88vh] bg-[#10131b]/95 backdrop-blur-2xl text-white rounded-2xl border border-white/15 ring-1 ring-white/5 shadow-[0_24px_64px_rgba(0,0,0,0.82)] flex flex-col overflow-hidden animate-fadeIn"
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-white/10 bg-black/40 flex items-start justify-between gap-4">
+        <div className="shrink-0 px-5 py-4 border-b border-white/10 bg-black/40 flex items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2.5 flex-wrap">
               <div className="w-8 h-8 rounded-xl bg-purple-500/20 border border-purple-400/35 text-purple-300 flex items-center justify-center shrink-0">
@@ -745,7 +745,7 @@ const SyncConflictModal = ({ isOpen, conflictData, onCancel, onResolve }) => {
         </div>
 
         {/* Summary & Quick Select Bar */}
-        <div className="px-5 py-3 border-b border-white/10 bg-white/[0.03] flex flex-wrap items-center justify-between gap-3">
+        <div className="shrink-0 px-5 py-3 border-b border-white/10 bg-white/[0.03] flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-200">
               <Laptop size={12} />
@@ -788,7 +788,7 @@ const SyncConflictModal = ({ isOpen, conflictData, onCancel, onResolve }) => {
         </div>
 
         {/* Scrollable Conflicts */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 space-y-4">
           {conflicts.map((conflict) => {
             const Icon = CATEGORY_ICON[conflict.id] || Layers;
             const choice = choices[conflict.id] || 'local';
@@ -967,7 +967,7 @@ const SyncConflictModal = ({ isOpen, conflictData, onCancel, onResolve }) => {
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-white/10 bg-black/45 space-y-2.5">
+        <div className="shrink-0 px-5 py-3.5 border-t border-white/10 bg-black/45 space-y-2.5">
           {error && (
             <div role="alert" className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-400/35 text-rose-200 text-xs flex items-center gap-2">
               <AlertCircle size={14} className="text-rose-400 shrink-0" />

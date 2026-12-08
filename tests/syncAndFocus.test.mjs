@@ -103,3 +103,92 @@ test('databaseService syncs todos, stats, focus, widgets, and encrypted API keys
   }
   assert.ok(!dbSrc.includes('landing_ai_chat_threads'), 'AI Studio chat threads must stay local');
 });
+
+test('useDialogFocus keeps portal dialogs interactive when opened over an existing dialog', async () => {
+  const focusSrc = await readFile(new URL('../src/hooks/useDialogFocus.js', import.meta.url), 'utf8');
+  assert.ok(focusSrc.includes('useLayoutEffect'), 'useDialogFocus must use useLayoutEffect to beat MutationObserver microtasks');
+
+  class MockElement {
+    constructor(id = '') {
+      this.id = id;
+      this.children = [];
+      this.parentElement = null;
+      this.inert = false;
+      this.isConnected = true;
+    }
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    closest(sel) {
+      if (sel !== '[inert]') return null;
+      let cur = this;
+      while (cur) {
+        if (cur.inert) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    focus() {
+      globalThis.document.activeElement = this;
+    }
+    querySelectorAll() { return []; }
+  }
+
+  const body = new MockElement('body');
+  const root = new MockElement('root');
+  const navbarDialog = new MockElement('navbar-dialog');
+  const portalBackdrop = new MockElement('sync-portal-backdrop');
+  const syncDialog = new MockElement('sync-dialog');
+  body.appendChild(root);
+  root.appendChild(navbarDialog);
+  portalBackdrop.appendChild(syncDialog);
+
+  const observers = [];
+  globalThis.HTMLElement = MockElement;
+  globalThis.document = {
+    body,
+    activeElement: root,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  globalThis.MutationObserver = class {
+    constructor(cb) { this.cb = cb; observers.push(this); }
+    observe() {}
+    disconnect() {}
+  };
+
+  const cleanups = [];
+  const transformed = focusSrc
+    .replace(/import\s*\{[^}]*\}\s*from\s*'react';/, `
+      const useLayoutEffect = (fn) => { const c = fn(); if (typeof c === 'function') globalThis.__dialogCleanups.push(c); };
+      const useRef = (val) => ({ current: val });
+    `);
+  globalThis.__dialogCleanups = cleanups;
+  const { default: useDialogFocus } = await import(`data:text/javascript,${encodeURIComponent(transformed)}`);
+
+  // 1. Navbar dialog opens
+  useDialogFocus({ current: navbarDialog }, true, () => {});
+  // 2. SyncConflictModal portal attaches to document.body while Navbar's observer fires
+  body.appendChild(portalBackdrop);
+  useDialogFocus({ current: syncDialog }, true, () => {});
+  for (const obs of observers) obs.cb();
+
+  assert.equal(portalBackdrop.inert, false, 'portal backdrop must remain interactive');
+  assert.equal(syncDialog.inert, false, 'sync dialog must remain interactive');
+  assert.equal(root.inert, true, 'background root should be inert while modal is open');
+
+  // 3. Closing SyncConflictModal restores root interactivity for Navbar
+  cleanups.pop()();
+  assert.equal(root.inert, false, 'closing modal must un-inert root');
+  cleanups.pop()();
+});

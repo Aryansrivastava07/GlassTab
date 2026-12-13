@@ -2,6 +2,7 @@
 // Provides CORS-free background fetching with TTL caching for Custom Widgets
 
 const FETCH_CACHE_PREFIX = 'widget_fetch_cache_';
+importScripts('studio-sites.js', 'gemini-studio-session.js');
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'WIDGET_SPEED_TEST') {

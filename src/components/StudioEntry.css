@@ -32,3 +32,25 @@
 
 html.high-contrast .entry-panel .entry-primary { background: #075985; color: white; }
 .entry-panel[role="dialog"]:focus { outline: none; }
+
+.studio-chooser { width: min(100%, 35rem); }
+.studio-chooser .entry-cover { min-height: clamp(7rem, 18vh, 9rem); }
+.studio-site-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .65rem; }
+.studio-site-tile { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; padding: .9rem;
+  border: 1px solid #34414e; border-radius: 14px; background: #19232e; color: #eef6ff; text-align: left; text-decoration: none; }
+.studio-site-tile:hover { border-color: #7ca8c2; background: #202e3b; }
+.studio-site-tile:focus-visible { outline: 2px solid #88d6ff; outline-offset: 2px; }
+.studio-site-icon { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 10px;
+  color: #c8e6ff; background: #293c4f; margin-bottom: .65rem; }
+.studio-site-icon[data-site="ChatGPT"] { background: #1a3a34; color: #a5e7d5; }
+.studio-site-icon[data-site="Claude"] { background: #45312c; color: #ffb89a; }
+.studio-site-icon[data-site="Ginnie"] { background: #342f49; color: #d6c5ff; }
+.studio-site-tile strong { font-size: .92rem; overflow-wrap: anywhere; }
+.studio-site-tile small { font-size: .73rem; color: #b8c6d4; }
+.studio-site-add { background: transparent; border-style: dashed; }
+.studio-site-add .studio-site-icon { background: transparent; }
+.studio-site-form, .studio-site-form label { display: grid; gap: .45rem; }
+.studio-site-form { gap: .9rem; font-size: .86rem; }
+.studio-site-form input { border: 1px solid #485b6d; border-radius: 9px; padding: .65rem; background: #0d151d; }
+.studio-site-form > div { display: flex; justify-content: flex-end; gap: 1rem; }
+@media (max-width: 480px) { .studio-site-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

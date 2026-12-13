@@ -99,6 +99,9 @@ Open **Cloudflare Dashboard > D1 > glasstab-ai-usage > Console** and run `SELECT
 - **Community Widget Store:** Discover, install, or publish community-created widgets directly to Cloud Firestore.
 
 ### 🤖 Gemini 3.8 Flash AI Studio
+
+In the installed extension, open **AI Studio** and choose **Gemini**, **ChatGPT**, **Claude**, or a saved AI site from the grid. Choose **Add AI** to save a site's name and HTTPS address, or **Ginnie** to use your GlassTab companion. On AI websites, use the dock to switch providers in the same tab or return to the **Dashboard**. Drag the dotted handle to move the dock, or focus it and use the arrow keys. GlassTab remembers its position on this device. Each site uses its own account, chat history, and message limits. If the dock is missing, allow GlassTab site access on that AI site in Chrome's Extensions menu and refresh the page.
+
 - **Ultra-Fast Reasoning:** Powered by Google Gemini 3.8 Flash with low latency and live Google Search grounding.
 - **Switchable AI Personas:**
   - **GlassTab AI:** A sharp, concise, code-savvy assistant.

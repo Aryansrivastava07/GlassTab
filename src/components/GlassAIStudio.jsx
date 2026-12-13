@@ -1,4 +1,5 @@
 import './StudioEntry.css';
+import StudioChooser from './StudioChooser';
 import { tryMode, guestReply, startGuestTalk } from '../services/guestStudio';
 ﻿import React, { useState, useEffect, useRef } from 'react';
 import { generateFreeImage, sendFreeText } from '../services/aiAccess';
@@ -223,8 +224,33 @@ export const GlassAIStudio = ({ onScrollToDashboard, isActive = true }) => {
   const { googleUser } = useAuth();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  if (tryMode) return <Studio effectiveUid="local_guest" isActive={isActive} onScrollToDashboard={onScrollToDashboard} />;
-  if (googleUser) return <Studio key={googleUser.uid} effectiveUid={googleUser.uid} isActive={isActive} onScrollToDashboard={onScrollToDashboard} />;
+  const [companionSelected, setCompanionSelected] = useState(false);
+  const extension = Boolean(globalThis.chrome?.runtime?.id && location.protocol === 'chrome-extension:');
+  const uid = tryMode ? 'local_guest' : googleUser?.uid;
+  const showChooser = extension && !(uid && companionSelected);
+  useEffect(() => {
+    if (!isActive) { setCompanionSelected(false); setError(''); }
+  }, [isActive]);
+  async function openCompanion() {
+    setError('');
+    if (!uid) {
+      setBusy(true);
+      try { await signInWithGoogle(); }
+      catch (err) {
+        setError(err.code === 'auth/popup-closed-by-user' ? 'Sign-in window closed.' : 'Google sign-in failed. Please try again.');
+        return;
+      } finally { setBusy(false); }
+    }
+    setCompanionSelected(true);
+  }
+  if (extension || uid) return <>
+    {showChooser && isActive && <StudioChooser signedIn={Boolean(uid)} busy={busy} signInError={error}
+      onCompanion={openCompanion} onClose={onScrollToDashboard} />}
+    {uid && <div className={showChooser ? 'hidden' : 'contents'}>
+      <Studio key={uid} effectiveUid={uid} isActive={isActive && !showChooser} onScrollToDashboard={onScrollToDashboard}
+        onChooseAI={extension ? () => setCompanionSelected(false) : undefined} />
+    </div>}
+  </>;
   return <section className="entry-panel" aria-labelledby="studio-login-heading">
     <header className="entry-cover">
       <div className="entry-brand"><Sparkles size={18}/>AI Studio</div>
@@ -232,19 +258,14 @@ export const GlassAIStudio = ({ onScrollToDashboard, isActive = true }) => {
       <h2 id="studio-login-heading">Sign in to use GlassTab AI</h2>
     </header>
     <div className="entry-body">
-    <p className="mb-5 text-sm leading-relaxed text-slate-300">Use your Google account to start a conversation, talk to Ginnie, or create your first image. Free images have a daily limit per account.</p>
-    <button disabled={busy} className="entry-primary w-full" onClick={async () => {
-      setBusy(true); setError('');
-      try { await signInWithGoogle(); }
-      catch (err) { setError(err.code === 'auth/popup-closed-by-user' ? 'Sign-in window closed.' : 'Google sign-in failed. Please try again.'); }
-      finally { setBusy(false); }
-    }}>{busy ? 'Signing in...' : 'Sign in with Google'}</button>
+    <p className="my-4 text-sm leading-relaxed text-slate-300">Sign in to GlassTab to chat with Ginnie, use Talk, or create an image. Free images have a daily limit per account.</p>
+    <button disabled={busy} className="entry-primary w-full" onClick={openCompanion}>{busy ? 'Signing in...' : 'Sign in with Google'}</button>
     {error && <p role="alert" className="mt-2 text-sm text-rose-300">{error}</p>}
     </div>
   </section>;
 };
 
-function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
+function Studio({ effectiveUid, isActive, onScrollToDashboard, onChooseAI }) {
   // --- STATE ---
   const [characters, setCharacters] = useState(() => getAllCharacters());
   const [activeCharacterId, setActiveCharacterId] = useState('ginnie'); // Ginnie as highlighted, Default available
@@ -927,6 +948,10 @@ function Studio({ effectiveUid, isActive, onScrollToDashboard }) {
           </div>
         </div>
 
+        {onChooseAI && <div className="px-4 pt-3 sm:px-6"><button onClick={onChooseAI} disabled={isGenerating || isVoiceMode}
+          className="rounded-lg border border-white/15 px-3 py-2 text-sm text-sky-200 hover:bg-white/10 disabled:opacity-50">
+          Choose another AI
+        </button></div>}
         {/* Message Stream Area */}
         <div ref={messagesContainerRef} role="log" aria-label="Chat messages" aria-live="polite" className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
           
